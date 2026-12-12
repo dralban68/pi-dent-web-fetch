@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -178,19 +179,102 @@ test("3.6 the cap counts bytes after content decoding", async (t) => {
   );
 });
 
-test("3.6 the call times out with the stated message", async (t) => {
+/** A fetch against the loopback server with the given limits and resolver (specs/web-fetch.md#test-seam). */
+function fetchWith(
+  url: string,
+  options: {
+    limits?: { fetch?: number; idle?: number };
+    resolve?: (host: string) => Promise<string[]>;
+    signal?: AbortSignal;
+  } = {},
+) {
+  return fetchPage({
+    url,
+    userAgent: "ua",
+    resolve: options.resolve ?? (async () => []),
+    allowedAddresses: new Set(["127.0.0.1"]),
+    limits: options.limits,
+    signal: options.signal,
+  });
+}
+
+function stageError(stage: string, url: string): (error: Error & { kind?: string }) => boolean {
+  const pattern = new RegExp(
+    `^WebFetch: timed out in ${stage} after \\d+\\.\\d s: ${url.replaceAll(".", "\\.")}$`,
+  );
+  return (error) => error.kind === "fetch" && pattern.test(error.message);
+}
+
+/** The first bytes of a gzip body, then silence: the headers and a few bytes, and no end. */
+function stallGzip(res: ServerResponse): void {
+  const full = gzipSync(Buffer.alloc(200_000, 0x61));
+  res.writeHead(200, { "content-type": "text/plain", "content-encoding": "gzip" });
+  res.write(full.subarray(0, 20));
+}
+
+// specs/web-fetch.md#timeout-and-cap
+test("3.6 stalled response headers end at the idle bound, and at the fetch budget", async (t) => {
   const server = await startServer(t);
   server.route("/slow", () => {});
+  const url = `${server.origin}/slow`;
   await assert.rejects(
-    fetchPage({
-      url: `${server.origin}/slow`,
-      userAgent: "ua",
-      resolve: async () => [],
-      allowedAddresses: new Set(["127.0.0.1"]),
-      timeoutMs: 100,
-    }),
-    { message: `WebFetch: timed out after 0.1 s fetching ${server.origin}/slow` },
+    fetchWith(url, { limits: { fetch: 5000, idle: 100 } }),
+    stageError("request", url),
   );
+});
+
+// specs/web-fetch.md#timeout-and-cap
+test("3.6 the fetch budget ends a stalled request, whatever its idle bound", async (t) => {
+  const server = await startServer(t);
+  server.route("/slow", () => {});
+  const url = `${server.origin}/slow`;
+  await assert.rejects(
+    fetchWith(url, { limits: { fetch: 100, idle: 5000 } }),
+    stageError("request", url),
+  );
+});
+
+// specs/web-fetch.md#timeout-and-cap
+test("3.6 a stalled DNS resolution ends at the idle bound and names the resolve stage", async () => {
+  const url = "https://stalled.example/";
+  await assert.rejects(
+    fetchWith(url, {
+      limits: { fetch: 5000, idle: 100 },
+      resolve: () => new Promise<string[]>(() => {}),
+    }),
+    stageError("resolve", url),
+  );
+});
+
+// specs/web-fetch.md#timeout-and-cap
+test("3.6 a gzip body that stalls ends at the idle bound, not never", async (t) => {
+  const server = await startServer(t);
+  server.route("/gz", (_req, res) => stallGzip(res));
+  const url = `${server.origin}/gz`;
+  const started = performance.now();
+  await assert.rejects(
+    fetchWith(url, { limits: { fetch: 5000, idle: 200 } }),
+    stageError("body", url),
+  );
+  assert.ok(performance.now() - started < 4000);
+});
+
+// specs/web-fetch.md#timeout-and-cap
+test("3.6 a gzip body that stalls is cancelled by the caller's abort, promptly", async (t) => {
+  const server = await startServer(t);
+  server.route("/gz", (_req, res) => stallGzip(res));
+  const controller = new AbortController();
+  // The stall is reached once the headers and first bytes arrive; the abort fires after that.
+  setTimeout(() => controller.abort(), 50);
+  const started = performance.now();
+  await assert.rejects(
+    fetchWith(`${server.origin}/gz`, {
+      limits: { fetch: 5000, idle: 5000 },
+      signal: controller.signal,
+    }),
+    { kind: "cancelled", message: "WebFetch: cancelled" },
+  );
+  assert.ok(performance.now() - started < 2000);
 });
 
 test("3.6 an aborted call is cancelled and writes nothing", async (t) => {

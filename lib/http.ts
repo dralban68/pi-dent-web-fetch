@@ -10,15 +10,17 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP, type LookupFunction } from "node:net";
-import type { Readable } from "node:stream";
+import { PassThrough, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
-import { blockedKind, canonicalIp, isLocalhostName } from "./address.ts";
+import { blockedKind, canonicalIp, isLocalhostName, resolveAddresses } from "./address.ts";
 import { isTextMediaType, mediaType } from "./decode.ts";
-import { WebFetchError, errorMessage } from "./errors.ts";
+import { WebFetchError, WebFetchTimeoutError, errorMessage, type TimeoutStage } from "./errors.ts";
 
 export const MAX_REDIRECTS = 5;
-export const TIMEOUT_MS = 30_000;
+/** specs/web-fetch.md#timeout-and-cap: `fetch` and `idle`, in ms, unless `FetchRequest.limits` replaces them. */
+export const FETCH_LIMITS = { fetch: 20_000, idle: 10_000 } as const;
 /** The cap of specs/web-fetch.md#timeout-and-cap for the text kinds of specs/web-fetch.md#content-types. */
 export const MAX_BODY_BYTES = 10 * 1024 * 1024;
 /** The cap of specs/web-fetch.md#timeout-and-cap for stored files, PDFs included (5.8). */
@@ -36,6 +38,14 @@ export interface Validators {
   readonly lastModified: string | null;
 }
 
+/** Durations in ms (specs/web-fetch.md#timeout-and-cap); each defaults to `FETCH_LIMITS`. */
+export interface FetchLimits {
+  /** The budget of the `resolve`, `request` and `body` stages of all hops, from the call's start. */
+  readonly fetch?: number;
+  /** The bound of one `resolve`, one `request`, and the `body` between network bytes. */
+  readonly idle?: number;
+}
+
 export interface FetchRequest {
   readonly url: string;
   readonly userAgent: string;
@@ -43,7 +53,7 @@ export interface FetchRequest {
   readonly signal?: AbortSignal | undefined;
   readonly resolve: Resolver;
   readonly allowedAddresses: ReadonlySet<string>;
-  readonly timeoutMs?: number;
+  readonly limits?: FetchLimits | undefined;
   readonly maxBytes?: number;
 }
 
@@ -59,14 +69,87 @@ export interface FetchResponse {
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
+/** What every stage of one call shares: its start, its URL, the caller's signal and the fetch budget. */
+interface CallClock {
+  readonly start: number;
+  readonly url: string;
+  readonly caller: AbortSignal | undefined;
+  readonly fetch: AbortSignal;
+}
+
 function header(headers: IncomingHttpHeaders, name: string): string | null {
   const value = headers[name];
   if (Array.isArray(value)) return value.join(", ");
   return value ?? null;
 }
 
+/**
+ * Runs one stage (specs/web-fetch.md#timeout-and-cap): it ends at the idle bound (re-armed by
+ * `touch`), at the fetch budget, or on the caller's abort, whichever first. The work gets a signal
+ * that fires then; a work that ignores it is left behind, the stage rejects regardless.
+ */
+function runStage<T>(
+  stage: TimeoutStage,
+  clock: CallClock,
+  idleMs: number,
+  work: (signal: AbortSignal, touch: () => void) => Promise<T>,
+): Promise<T> {
+  return new Promise<T>((done, fail) => {
+    const ctl = new AbortController();
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    let finished = false;
+    const touch = (): void => {
+      if (finished) return;
+      clearTimeout(idle);
+      idle = setTimeout(() => ctl.abort(), idleMs);
+    };
+    const outer = (): void => ctl.abort();
+    const finish = (): void => {
+      finished = true;
+      clearTimeout(idle);
+      clock.fetch.removeEventListener("abort", outer);
+      clock.caller?.removeEventListener("abort", outer);
+    };
+    ctl.signal.addEventListener(
+      "abort",
+      () => {
+        finish();
+        if (clock.caller?.aborted === true) {
+          fail(new WebFetchError("cancelled", "WebFetch: cancelled"));
+          return;
+        }
+        const seconds = (performance.now() - clock.start) / 1000;
+        fail(new WebFetchTimeoutError(stage, seconds, clock.url));
+      },
+      { once: true },
+    );
+    clock.fetch.addEventListener("abort", outer, { once: true });
+    clock.caller?.addEventListener("abort", outer, { once: true });
+    touch();
+    if (clock.fetch.aborted || clock.caller?.aborted === true) {
+      ctl.abort();
+      return;
+    }
+    work(ctl.signal, touch).then(
+      (value) => {
+        finish();
+        done(value);
+      },
+      (error: unknown) => {
+        finish();
+        fail(error);
+      },
+    );
+  });
+}
+
 /** The checked address to connect to, or the guard's refusal (specs/web-fetch.md#address-guard). */
-async function guardedAddress(url: URL, request: FetchRequest): Promise<string> {
+async function guardedAddress(
+  url: URL,
+  request: FetchRequest,
+  clock: CallClock,
+  idleMs: number,
+): Promise<string> {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (isIP(host) === 0 && isLocalhostName(host)) {
     throw new WebFetchError("fetch", `WebFetch: refused ${url.href}: ${host} is a loopback name`);
@@ -74,8 +157,11 @@ async function guardedAddress(url: URL, request: FetchRequest): Promise<string> 
   let addresses: string[];
   if (isIP(host) === 0) {
     try {
-      addresses = await request.resolve(host);
+      addresses = await runStage("resolve", clock, idleMs, (signal) =>
+        resolveAddresses(request.resolve, host, signal),
+      );
     } catch (error) {
+      if (error instanceof WebFetchError) throw error;
       throw new WebFetchError("fetch", `WebFetch: cannot resolve ${host}: ${errorMessage(error)}`);
     }
     if (addresses.length === 0) {
@@ -128,42 +214,78 @@ function send(url: URL, address: string, headers: Record<string, string>, signal
   });
 }
 
-function decoded(response: IncomingMessage): Readable {
+/** The decoder of the body's Content-Encoding; a pass-through when there is none. */
+function decoder(response: IncomingMessage): Transform {
   const encoding = (header(response.headers, "content-encoding") ?? "").trim().toLowerCase();
-  if (encoding === "" || encoding === "identity") return response;
-  if (encoding === "gzip" || encoding === "x-gzip") return response.pipe(createGunzip());
-  if (encoding === "deflate") return response.pipe(createInflate());
-  if (encoding === "br") return response.pipe(createBrotliDecompress());
+  if (encoding === "" || encoding === "identity") return new PassThrough();
+  if (encoding === "gzip" || encoding === "x-gzip") return createGunzip();
+  if (encoding === "deflate") return createInflate();
+  if (encoding === "br") return createBrotliDecompress();
   response.destroy();
   throw new Error(`unknown Content-Encoding ${encoding}`);
 }
 
-async function readBody(response: IncomingMessage, maxBytes: number, finalUrl: string) {
-  const stream = decoded(response);
+/**
+ * Reads the body of the `body` stage (specs/web-fetch.md#timeout-and-cap). `pipeline` destroys every
+ * stream on a failure, the decoder included; `signal` destroys the response.
+ */
+async function readBody(
+  response: IncomingMessage,
+  maxBytes: number,
+  finalUrl: string,
+  signal: AbortSignal,
+  touch: () => void,
+): Promise<Buffer> {
+  const decode = decoder(response);
+  const tap = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      touch();
+      callback(null, chunk);
+    },
+  });
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of stream) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-    size += buffer.length;
-    if (size > maxBytes) {
-      response.destroy();
-      stream.destroy();
-      throw new WebFetchError(
-        "fetch",
-        `WebFetch: response from ${finalUrl} exceeds ${maxBytes} bytes; nothing was cached`,
-      );
-    }
-    chunks.push(buffer);
+  const onAbort = (): void => {
+    response.destroy();
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    await pipeline(response, tap, decode, async (source: AsyncIterable<Buffer>) => {
+      for await (const chunk of source) {
+        size += chunk.length;
+        if (size > maxBytes) {
+          throw new WebFetchError(
+            "fetch",
+            `WebFetch: response from ${finalUrl} exceeds ${maxBytes} bytes; nothing was cached`,
+          );
+        }
+        chunks.push(chunk);
+      }
+    });
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
   return Buffer.concat(chunks);
 }
 
-/** Fetches `request.url` per specs/web-fetch.md#request-headers, specs/web-fetch.md#address-guard, specs/web-fetch.md#redirects, specs/web-fetch.md#timeout-and-cap, specs/web-fetch.md#responses. */
+/**
+ * Fetches `request.url` per specs/web-fetch.md#request-headers, specs/web-fetch.md#address-guard,
+ * specs/web-fetch.md#redirects, specs/web-fetch.md#timeout-and-cap, specs/web-fetch.md#responses.
+ * The `resolve`, `request` and `body` stages end at their idle bound and at the fetch budget, and on
+ * `request.signal`; a timeout rejects with a `WebFetchTimeoutError` naming the stage.
+ */
 export async function fetchPage(request: FetchRequest): Promise<FetchResponse> {
-  const timeoutMs = request.timeoutMs ?? TIMEOUT_MS;
-  const deadline = AbortSignal.timeout(timeoutMs);
-  const signal =
-    request.signal === undefined ? deadline : AbortSignal.any([request.signal, deadline]);
+  const fetchMs = request.limits?.fetch ?? FETCH_LIMITS.fetch;
+  const idleMs = request.limits?.idle ?? FETCH_LIMITS.idle;
+  const budget = new AbortController();
+  const budgetTimer = setTimeout(() => budget.abort(), fetchMs);
+  const clock: CallClock = {
+    start: performance.now(),
+    url: request.url,
+    caller: request.signal,
+    fetch: budget.signal,
+  };
   const headers: Record<string, string> = {
     "user-agent": request.userAgent,
     accept: ACCEPT,
@@ -173,92 +295,81 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResponse> {
   if (request.validators?.lastModified != null) {
     headers["if-modified-since"] = request.validators.lastModified;
   }
-  const failure = (hop: string, error: unknown): WebFetchError => {
-    if (request.signal?.aborted === true)
-      return new WebFetchError("cancelled", "WebFetch: cancelled");
-    if (deadline.aborted) {
-      return new WebFetchError(
-        "fetch",
-        `WebFetch: timed out after ${timeoutMs / 1000} s fetching ${request.url}`,
-      );
-    }
-    if (error instanceof WebFetchError) return error;
-    return new WebFetchError("fetch", `WebFetch: fetching ${hop} failed: ${errorMessage(error)}`);
-  };
-  const aborted = new Promise<never>((_resolve, reject) => {
-    if (signal.aborted) reject(signal.reason);
-    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-  });
-  // Each race below consumes the rejection; this only keeps it from counting as unhandled.
-  aborted.catch(() => {});
 
-  let url = new URL(request.url);
-  for (let redirects = 0; ; redirects += 1) {
-    const hop = url.href;
-    let response: IncomingMessage;
-    try {
-      const address = await Promise.race([guardedAddress(url, request), aborted]);
-      response = await send(url, address, headers, signal);
-    } catch (error) {
-      throw failure(hop, error);
-    }
-    const status = response.statusCode ?? 0;
-    if (REDIRECTS.has(status)) {
-      response.resume();
-      if (redirects >= MAX_REDIRECTS) {
-        throw new WebFetchError(
-          "fetch",
-          `WebFetch: more than ${MAX_REDIRECTS} redirects from ${request.url}`,
-        );
+  let hop = request.url;
+  try {
+    let url = new URL(request.url);
+    for (let redirects = 0; ; redirects += 1) {
+      hop = url.href;
+      const address = await guardedAddress(url, request, clock, idleMs);
+      const response = await runStage("request", clock, idleMs, (signal) =>
+        send(url, address, headers, signal),
+      );
+      const status = response.statusCode ?? 0;
+      if (REDIRECTS.has(status)) {
+        response.resume();
+        if (redirects >= MAX_REDIRECTS) {
+          throw new WebFetchError(
+            "fetch",
+            `WebFetch: more than ${MAX_REDIRECTS} redirects from ${request.url}`,
+          );
+        }
+        const location = header(response.headers, "location");
+        let target: URL;
+        try {
+          if (location === null) throw new Error("no Location");
+          target = new URL(location, hop);
+        } catch {
+          throw new WebFetchError("fetch", `WebFetch: redirect from ${hop} has no valid Location`);
+        }
+        if (target.protocol !== "http:" && target.protocol !== "https:") {
+          throw new WebFetchError(
+            "fetch",
+            `WebFetch: redirect to ${target.href} refused: only http and https`,
+          );
+        }
+        url = target;
+        continue;
       }
-      const location = header(response.headers, "location");
-      let target: URL;
-      try {
-        if (location === null) throw new Error("no Location");
-        target = new URL(location, hop);
-      } catch {
-        throw new WebFetchError("fetch", `WebFetch: redirect from ${hop} has no valid Location`);
+      const hasValidator =
+        headers["if-none-match"] !== undefined || headers["if-modified-since"] !== undefined;
+      const ok = (status >= 200 && status <= 299) || (status === 304 && hasValidator);
+      if (!ok) {
+        response.resume();
+        throw new WebFetchError("fetch", `WebFetch: HTTP ${status} from ${hop}`);
       }
-      if (target.protocol !== "http:" && target.protocol !== "https:") {
-        throw new WebFetchError(
-          "fetch",
-          `WebFetch: redirect to ${target.href} refused: only http and https`,
-        );
+      if (status === 304) {
+        response.resume();
+        return {
+          status,
+          finalUrl: hop,
+          contentType: header(response.headers, "content-type"),
+          etag: header(response.headers, "etag"),
+          lastModified: header(response.headers, "last-modified"),
+          body: Buffer.alloc(0),
+        };
       }
-      url = target;
-      continue;
+      const maxBytes =
+        request.maxBytes ??
+        (isTextMediaType(mediaType(header(response.headers, "content-type")) ?? "")
+          ? MAX_BODY_BYTES
+          : MAX_STORED_BYTES);
+      const body = await runStage("body", clock, idleMs, (signal, touch) =>
+        readBody(response, maxBytes, hop, signal, touch),
+      );
+      return {
+        status,
+        finalUrl: hop,
+        contentType: header(response.headers, "content-type"),
+        etag: header(response.headers, "etag"),
+        lastModified: header(response.headers, "last-modified"),
+        body,
+      };
     }
-    const hasValidator =
-      headers["if-none-match"] !== undefined || headers["if-modified-since"] !== undefined;
-    const ok = (status >= 200 && status <= 299) || (status === 304 && hasValidator);
-    if (!ok) {
-      response.resume();
-      throw new WebFetchError("fetch", `WebFetch: HTTP ${status} from ${hop}`);
-    }
-    let body: Buffer;
-    try {
-      body =
-        status === 304
-          ? Buffer.alloc(0)
-          : await readBody(
-              response,
-              request.maxBytes ??
-                (isTextMediaType(mediaType(header(response.headers, "content-type")) ?? "")
-                  ? MAX_BODY_BYTES
-                  : MAX_STORED_BYTES),
-              hop,
-            );
-    } catch (error) {
-      throw failure(hop, error);
-    }
-    if (status === 304) response.resume();
-    return {
-      status,
-      finalUrl: hop,
-      contentType: header(response.headers, "content-type"),
-      etag: header(response.headers, "etag"),
-      lastModified: header(response.headers, "last-modified"),
-      body,
-    };
+  } catch (error) {
+    if (error instanceof WebFetchError) throw error;
+    throw new WebFetchError("fetch", `WebFetch: fetching ${hop} failed: ${errorMessage(error)}`);
+  } finally {
+    clearTimeout(budgetTimer);
   }
 }

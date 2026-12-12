@@ -95,6 +95,35 @@ export function canonicalIp(ip: string): string {
   return ip;
 }
 
+/**
+ * Resolves a host name with the resolver of specs/web-fetch.md#test-seam; rejects with the signal's
+ * reason when `signal` fires first (specs/web-fetch.md#timeout-and-cap), the resolver left running.
+ */
+export function resolveAddresses(
+  resolve: (hostname: string) => Promise<string[]>,
+  hostname: string,
+  signal: AbortSignal,
+): Promise<string[]> {
+  return new Promise<string[]>((done, fail) => {
+    if (signal.aborted) {
+      fail(signal.reason);
+      return;
+    }
+    const onAbort = (): void => fail(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    resolve(hostname).then(
+      (addresses) => {
+        signal.removeEventListener("abort", onAbort);
+        done(addresses);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        fail(error);
+      },
+    );
+  });
+}
+
 /** Whether a host name is a loopback name: `localhost` or a name under it. */
 export function isLocalhostName(host: string): boolean {
   const lower = host.toLowerCase().replace(/\.$/, "");

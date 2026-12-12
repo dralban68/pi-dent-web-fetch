@@ -14,6 +14,19 @@ export class WebFetchError extends Error {
   }
 }
 
+/** The stages of specs/web-fetch.md#timeout-and-cap that the request layer bounds. */
+export type TimeoutStage = "resolve" | "request" | "body";
+
+/** A stage that passed its bound (specs/web-fetch.md#timeout-and-cap); a `fetch` failure. */
+export class WebFetchTimeoutError extends WebFetchError {
+  readonly stage: TimeoutStage;
+  constructor(stage: TimeoutStage, seconds: number, url: string) {
+    super("fetch", `WebFetch: timed out in ${stage} after ${seconds.toFixed(1)} s: ${url}`);
+    this.name = "WebFetchTimeoutError";
+    this.stage = stage;
+  }
+}
+
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
