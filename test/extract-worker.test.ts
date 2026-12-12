@@ -57,6 +57,23 @@ test("5.10 a Markdown body with embedded HTML extracted in the worker equals the
   assert.deepEqual(result, { outcome: "done", extracted: extract("markdown", body, URL_PAGE) });
 });
 
+// specs/web-fetch.md#timeout-and-cap: a bound above the longest timer delay waits its full time.
+test("5.10 a bound above the longest timer delay does not fire early and warns of nothing", async () => {
+  const warnings: string[] = [];
+  const onWarning = (warning: Error): void => {
+    warnings.push(warning.name);
+  };
+  process.on("warning", onWarning);
+  try {
+    const result = await extractInWorker(requestOf("html", article), { timeoutMs: 3_000_000_000 });
+    assert.deepEqual(result, { outcome: "done", extracted: extract("html", article, URL_PAGE) });
+    await new Promise((settle) => setImmediate(settle));
+  } finally {
+    process.off("warning", onWarning);
+  }
+  assert.deepEqual(warnings, []);
+});
+
 // specs/web-fetch.md#extraction-worker
 test("5.10 a pathological page is stopped at its bound and the call settles within bound plus margin", async () => {
   const bound = 500;

@@ -475,7 +475,7 @@ export async function writeEntryFiles(
     const keep = new Set<string>(next.fileName == null ? [] : [next.fileName]);
     if (write.file !== undefined) keep.add(basename(write.file[0]));
     await writeEntry(location, paths, files, signal);
-    if (!separate) await removeDuplicate(paths.dir, paths.extracted);
+    if (!separate) await removeDuplicate(paths.extracted, notices);
     await removeStrayFiles(paths.dir, keep, notices);
     if (dropChunks) {
       try {
@@ -575,7 +575,12 @@ async function hashEntry(paths: EntryPaths, entry: EntryWrite): Promise<Meta> {
   if (entry.file !== undefined) {
     fileSha256 = sha256Bytes(entry.file[1]);
   } else if (name !== null) {
-    const stored = await readOptionalBytes(filePath(paths.dir, name));
+    let stored: Buffer | undefined;
+    try {
+      stored = await readOptionalBytes(filePath(paths.dir, name));
+    } catch (error) {
+      throw new CacheWriteError(paths.dir, errorMessage(error), { renamed: false, cut: false });
+    }
     fileSha256 = stored === undefined ? null : sha256Bytes(stored);
   }
   return {
@@ -586,13 +591,15 @@ async function hashEntry(paths: EntryPaths, entry: EntryWrite): Promise<Meta> {
   };
 }
 
-/** Removes an `extracted.md` that would equal `content.md` (specs/web-fetch.md#writing). */
-async function removeDuplicate(dir: string, extracted: string): Promise<void> {
+/**
+ * Removes an `extracted.md` that would equal `content.md` (specs/web-fetch.md#writing). The write's
+ * `meta.json` is already renamed, so a failed removal is a notice, not a failed write.
+ */
+async function removeDuplicate(extracted: string, notices: string[]): Promise<void> {
   try {
     await rm(extracted, { force: true });
   } catch (error) {
-    // meta.json already describes the files beside it, so the entry stays valid here.
-    throw new CacheWriteError(dir, errorMessage(error), { renamed: false, cut: false });
+    notices.push(removeNotice(extracted, error));
   }
 }
 
@@ -616,7 +623,14 @@ async function removeStrayFiles(
   for (const name of names) {
     if (!name.startsWith("file.") || keep.has(name)) continue;
     const path = join(dir, name);
-    if (!(await isFile(path))) continue;
+    let file: boolean;
+    try {
+      file = (await stat(path)).isFile();
+    } catch (error) {
+      notices.push(removeNotice(path, error));
+      continue;
+    }
+    if (!file) continue;
     try {
       await rm(path, { force: true });
     } catch (error) {
@@ -627,14 +641,6 @@ async function removeStrayFiles(
 
 function removeNotice(path: string, error: unknown): string {
   return `Cannot remove ${path}: ${errorMessage(error)}.`;
-}
-
-async function isFile(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isFile();
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -674,8 +680,12 @@ export async function writeEntry(
   files: readonly (readonly [path: string, content: string | Buffer])[],
   signal?: AbortSignal,
 ): Promise<void> {
-  await ensureCacheDirectory(location);
-  await mkdir(paths.dir, { recursive: true });
+  try {
+    await ensureCacheDirectory(location);
+    await mkdir(paths.dir, { recursive: true });
+  } catch (error) {
+    throw new CacheWriteError(paths.dir, errorMessage(error), { renamed: false, cut: false });
+  }
   await withEntryTurn(paths.dir, () => renameFiles(paths.dir, files, signal));
 }
 

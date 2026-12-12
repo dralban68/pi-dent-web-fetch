@@ -1,7 +1,7 @@
 /** specs/web-fetch.md#cache, specs/web-fetch.md#result: cache location, entries, freshness, stale copies, result. */
 
 import assert from "node:assert/strict";
-import { chmod, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -17,7 +17,7 @@ import {
   type Meta,
 } from "../lib/cache.ts";
 import type { CacheLocation } from "../lib/location.ts";
-import type { Turns } from "../lib/turns.ts";
+import { boundTurns, type Turns } from "../lib/turns.ts";
 import { call, html, resultText, startServer, tempDir, text } from "./helpers.ts";
 
 const PAGE = `<article><h1>Cached</h1><p>${"Text worth caching for later reading. ".repeat(10)}</p></article>`;
@@ -559,4 +559,125 @@ test("4.3 a stored file that cannot be removed is a notice of the write", async 
   const read = await readEntry(paths);
   assert.ok(read !== "absent" && read !== "unreadable");
   assert.equal(read.meta.fileName, "file.png");
+});
+
+// specs/web-fetch.md#writing: a failed write is the tool error, whatever step fails.
+test("4.3 a cache directory that cannot be created fails the write as a cache write error", async (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("a folder the user cannot write needs a user that is not root");
+    return;
+  }
+  const cwd = await tempDir(t);
+  const { location, paths } = store(cwd);
+  await chmod(cwd, 0o555);
+  try {
+    const failure = await attempt(
+      writeEntryFiles(location, paths, {
+        extracted: "first\n",
+        content: "first\n",
+        meta: fixture(),
+      }),
+    );
+    assert.ok(failure instanceof CacheWriteError);
+    assert.equal(failure.renamed, false);
+    assert.equal(failure.cut, false);
+    assert.equal(failure.intact, true);
+    assert.match(failure.message, /^WebFetch: cannot write the cache entry .+: .+/);
+    assert.ok(failure.message.includes(paths.dir));
+  } finally {
+    await chmod(cwd, 0o755);
+  }
+});
+
+// specs/web-fetch.md#writing: a stored file that cannot be read fails the write before any rename.
+test("4.3 an entry whose stored file cannot be read fails the write as a cache write error", async (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("a folder the user cannot read needs a user that is not root");
+    return;
+  }
+  const cwd = await tempDir(t);
+  const { location, paths } = store(cwd);
+  await writeEntryFiles(location, paths, {
+    extracted: "",
+    content: "",
+    meta: fixture({ fileName: "file.png", fileBytes: PNG.length, bytes: PNG.length }),
+    file: [join(paths.dir, "file.png"), PNG],
+  });
+  await chmod(paths.dir, 0o000);
+  try {
+    const failure = await attempt(
+      writeEntryFiles(location, paths, {
+        extracted: "second\n",
+        content: "second\n",
+        meta: fixture({ fileName: "file.png", fileBytes: PNG.length, bytes: PNG.length }),
+      }),
+    );
+    assert.ok(failure instanceof CacheWriteError);
+    assert.equal(failure.renamed, false);
+    assert.equal(failure.intact, true);
+  } finally {
+    await chmod(paths.dir, 0o755);
+  }
+});
+
+// specs/web-fetch.md#writing: a duplicate extracted.md that cannot be removed is a notice; the entry stays.
+test("4.3 a duplicate extracted.md that cannot be removed is a notice, and the new entry stays", async (t) => {
+  const cwd = await tempDir(t);
+  const { location, paths } = store(cwd);
+  await writeEntryFiles(location, paths, {
+    extracted: "first\n",
+    content: "other\n",
+    meta: fixture(),
+  });
+  // A folder cannot be removed without `recursive`, and the renames before the removal succeed.
+  await rm(paths.extracted);
+  await mkdir(paths.extracted);
+  await writeFile(join(paths.extracted, "kept"), "");
+  const outcome = await writeEntryFiles(location, paths, {
+    extracted: "second\n",
+    content: "second\n",
+    meta: fixture({ bytes: 7 }),
+  });
+  assert.equal(outcome.notices.length, 1);
+  assert.match(outcome.notices[0] ?? "", /^Cannot remove .*extracted\.md: .+\.$/);
+  assert.equal(outcome.meta.contentSha256, sha256("second\n"));
+  assert.equal(await readFile(paths.content, "utf8"), "second\n");
+});
+
+// specs/web-fetch.md#writing: a stored file that cannot be inspected is a removal notice, and stays.
+test("4.3 a stray stored file that cannot be inspected is a removal notice and stays", async (t) => {
+  const cwd = await tempDir(t);
+  const { location, paths } = store(cwd);
+  await writeEntryFiles(location, paths, {
+    extracted: "first\n",
+    content: "first\n",
+    meta: fixture(),
+  });
+  // A link to itself: stat fails on it with ELOOP, on any system and user.
+  const loop = join(paths.dir, "file.loop");
+  await symlink(loop, loop);
+  const outcome = await writeEntryFiles(location, paths, {
+    extracted: "second\n",
+    content: "second\n",
+    meta: fixture({ bytes: 7 }),
+  });
+  assert.equal(outcome.notices.length, 1);
+  assert.match(outcome.notices[0] ?? "", /^Cannot remove .*file\.loop: .+\.$/);
+  assert.ok((await readdir(paths.dir)).includes("file.loop"), "still there");
+});
+
+// specs/web-fetch.md#writing: a turn ends at the latest when the call that holds it settles.
+test("4.3 a turn that outlives its call does not block a later read of the entry", async (t) => {
+  const cwd = await tempDir(t);
+  const { paths } = store(cwd);
+  const settled = new AbortController();
+  // The held turn never ends by its own work: only its call settling releases it.
+  void boundTurns(settled.signal, () =>
+    withEntryTurn(paths.dir, () => new Promise<void>(() => {})),
+  );
+  const read = readEntry(paths).then(() => "read");
+  const blocked = new Promise<string>((done) => setTimeout(() => done("blocked"), 100));
+  assert.equal(await Promise.race([read, blocked]), "blocked", "the held turn blocks the read");
+  settled.abort();
+  assert.equal(await read, "read");
 });

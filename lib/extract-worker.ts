@@ -11,6 +11,7 @@ import type { ContentKind } from "./decode.ts";
 import type { Extracted } from "./extract.ts";
 import type { FallbackKind } from "./fallback.ts";
 import { errorMessage } from "./errors.ts";
+import { stepTimer } from "./timer.ts";
 
 /** The extraction of a body (specs/web-fetch.md#content): the worker decodes it, then extracts. */
 export interface ExtractRequest {
@@ -105,13 +106,13 @@ export function runInWorker<T>(
 
   return new Promise<WorkerSettled<T>>((resolve, reject) => {
     const worker = new Worker(ENTRY);
-    let timer: NodeJS.Timeout | undefined;
+    let cancelTimer: (() => void) | undefined;
     let settled = false;
 
     const finish = (action: () => void): void => {
       if (settled) return;
       settled = true;
-      if (timer !== undefined) clearTimeout(timer);
+      cancelTimer?.();
       signal?.removeEventListener("abort", onAbort);
       // Terminating interrupts a synchronous extraction; the promise of terminate is not awaited,
       // so the call settles at once.
@@ -122,7 +123,9 @@ export function runInWorker<T>(
     const failed = (message: string): void => finish(() => reject(new Error(message)));
 
     if (Number.isFinite(options.timeoutMs)) {
-      timer = setTimeout(() => finish(() => resolve({ outcome: "timeout" })), options.timeoutMs);
+      cancelTimer = stepTimer(options.timeoutMs, () =>
+        finish(() => resolve({ outcome: "timeout" })),
+      );
     }
     signal?.addEventListener("abort", onAbort, { once: true });
 
