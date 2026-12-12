@@ -18,7 +18,7 @@ cannot steer the agent into the local network.
 ## How it works
 
 - **Input:** `url` (http or https), and optionally `refresh`, `maxAgeHours` (default 24),
-  `reformat`, `wait` and `cache`.
+  `reformat`, `wait`, `cache` and `timeout` (seconds, default 300).
 - **HTML** goes through the sanitizer, then Readability and conversion to Markdown. Markdown and
   plain text keep their text; their embedded HTML is sanitized.
 - **JSON, CSV and XML** are kept as cleaned text, their structure intact.
@@ -36,8 +36,8 @@ cannot steer the agent into the local network.
   finished chunk saved, so an interrupted task resumes on the next `"reformat": true`. `meta.json`
   and the result's `Reformat:` line show its state; `"wait": <seconds>` waits for it, and a
   message announces its end.
-- **Limits:** 30 s per call for fetch and extraction, 20 s of it for the fetch, 10 s without
-  progress in a network step; a call that passes one fails with an error naming the stage, or
+- **Limits:** `timeout` seconds per call for fetch and extraction (default 300, no upper limit),
+  10 s without progress in a network step; a call that passes one fails with an error naming the stage, or
   serves the old copy as `stale`. A new page whose extraction takes too long is served as plain text
   without structure, and the result says so. 10 MiB for text bodies, 50 MiB for stored files; 100
   PDF pages; 32 reformat chunks of 60 s each.

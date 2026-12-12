@@ -37,19 +37,23 @@ In this spec, cwd means the context's `cwd` of the call.
 
 The extension MUST register exactly one tool, with `name` `WebFetch` and `label` `Web Fetch`.
 
-| Parameter     | Type    | Required | Default                     | Meaning                                                                                                          |
-| ------------- | ------- | -------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `url`         | string  | yes      |                             | The page to fetch                                                                                                |
-| `refresh`     | boolean | no       | `false`                     | Fetch unconditionally, even when fresh ([freshness](#freshness))                                                 |
-| `maxAgeHours` | number  | no       | `24`                        | Freshness limit in hours, minimum 0 (inclusive)                                                                  |
-| `reformat`    | boolean | no       | `false`                     | Start or resume the reformat of the Markdown by the reformat model ([reformat](#reformat))                       |
-| `wait`        | number  | no       | `0`                         | Seconds to wait for the entry's reformat task, 0 to 600, both inclusive ([following a task](#reformat-progress)) |
-| `cache`       | string  | no       | [location](#cache-location) | The cache location ([location](#cache-location))                                                                 |
+| Parameter     | Type    | Required | Default                     | Meaning                                                                                                           |
+| ------------- | ------- | -------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `url`         | string  | yes      |                             | The page to fetch                                                                                                 |
+| `refresh`     | boolean | no       | `false`                     | Fetch unconditionally, even when fresh ([freshness](#freshness))                                                  |
+| `maxAgeHours` | number  | no       | `24`                        | Freshness limit in hours, minimum 0 (inclusive)                                                                   |
+| `reformat`    | boolean | no       | `false`                     | Start or resume the reformat of the Markdown by the reformat model ([reformat](#reformat))                        |
+| `wait`        | number  | no       | `0`                         | Seconds to wait for the entry's reformat task, 0 to 600, both inclusive ([following a task](#reformat-progress))  |
+| `cache`       | string  | no       | [location](#cache-location) | The cache location ([location](#cache-location))                                                                  |
+| `timeout`     | number  | no       | `300`                       | Seconds the call may take, above 0, with no upper limit ([deadline, cancellation and size cap](#timeout-and-cap)) |
 
 The schema MUST declare `minimum: 0` for `maxAgeHours`; the tool MUST also refuse a negative or
 non-finite `maxAgeHours` with the tool error `WebFetch: maxAgeHours must be a number of 0 or more`.
 It MUST likewise declare `minimum: 0` and `maximum: 600` for `wait`, and refuse any other or
-non-finite `wait` with the tool error `WebFetch: wait must be a number from 0 to 600`.
+non-finite `wait` with the tool error `WebFetch: wait must be a number from 0 to 600`. It MUST
+declare `exclusiveMinimum: 0` and no maximum for `timeout`, and refuse a `timeout` of 0 or less or
+a non-finite one with the tool error `WebFetch: timeout must be a number above 0`. These errors
+are raised before the URL checks of [URL validation](#url-validation).
 
 ### 2.2 Package {#package}
 
@@ -81,7 +85,8 @@ The library MUST provide a factory that builds the tool from these options:
 | `stall`            | a stage name of [deadline, cancellation and size cap](#timeout-and-cap) | none                                           |
 
 A key of `limits` replaces the duration this spec names with that key in code font: `deadline`,
-`fetch`, `idle` and `reserve` ([deadline, cancellation and size cap](#timeout-and-cap)), `chunk`
+the default of the `timeout` parameter, `idle` and `reserve`
+([deadline, cancellation and size cap](#timeout-and-cap)), `chunk`
 ([completion](#completion)), `heartbeat` ([task](#reformat-task)) and `orphan`
 ([reuse and resume](#reuse)). With `stall`, the work of the named stage never ends and ignores its
 signal; for `extract`, that work is the extraction in its worker, not the fallback
@@ -192,14 +197,16 @@ does not need does not run:
 | `write`    | Writing the entry ([writing](#writing))                                                                                    | the deadline                                                                                |
 | `reformat` | Starting the reformat ([request and model](#reformat-model)), from the model's resolution to the task's first write        | the deadline                                                                                |
 
-The deadline is 30 s (`deadline`) after `execute` was called, plus the time spent in the wait of
-[following a task](#reformat-progress). `idle` is 10 s and `reserve` is 2 s. The `resolve`,
-`request` and `body` stages of all hops MUST also end 20 s (`fetch`) after `execute` was called.
+The deadline is the call's timeout after `execute` was called, plus the time spent in the wait of
+[following a task](#reformat-progress). The timeout is the `timeout` parameter in seconds, 300 s
+(`deadline`) when it is absent; no other limit caps it, and it bounds this call only, not a
+reformat task. `idle` is 10 s. `reserve` is 2 s, or a tenth of the timeout when that is less. The
+fetch over all hops has no budget of its own: it ends at the deadline.
 Reading the entry after the wait is the `cache` stage again. Everything a call does before it
 returns belongs to a stage or to the wait.
 
-Each stage's work gets one signal, which fires on the caller's abort signal, at the stage's bound,
-at `fetch` for the three fetch stages, and at the deadline, whichever comes first. When it fires,
+Each stage's work gets one signal, which fires on the caller's abort signal, at the stage's bound
+and at the deadline, whichever comes first. When it fires,
 the work MUST stop: the connection is destroyed, and [extraction worker](#extraction-worker) and
 [writing](#writing) say how a worker and a write stop. Content decoding MUST NOT delay this: a
 `gzip`, `deflate` or `br` body that stalls ends at the `body` bound, and on the abort signal, like
@@ -1256,7 +1263,12 @@ that differs from the info string, and a label line with other text in it, each 
 `text changed`; and an input fence that already has a language not letting the output drop an
 unrelated line before it.
 
-Deadline tests MUST set `limits` through the seam so that they run in under 5 s each, and cover:
+Deadline tests MUST set `limits` through the seam, or the `timeout` parameter, so that they run in
+under 5 s each, and cover:
+
+- the `timeout` parameter: a stalled body ended at a `timeout` shorter than `deadline`; a body
+  that outlasts `deadline` fetched under a longer `timeout`; the tool error for 0, a negative and
+  a non-finite `timeout`; the schema's `exclusiveMinimum` and absent maximum;
 
 - the deadline invariant: for each stage of [deadline, cancellation and size cap](#timeout-and-cap), a call with `stall` set to it
   settles within `deadline` plus 1000 ms: for `extract` with no entry, with the fallback and its
@@ -1268,7 +1280,7 @@ Deadline tests MUST set `limits` through the seam so that they run in under 5 s 
 - a gzip-encoded body whose server sends its headers and first bytes and then nothing, ended at
   the `idle` bound with the error naming `body`, and ended within 1000 ms by the abort signal;
 - a resolution, a hop that sends no headers, and an unencoded body that stalls, each ended at its
-  bound; a slow but steady fetch ended at `fetch`;
+  bound; a slow but steady body, never idle, ended at the deadline with the error naming `body`;
 - the `Timings:` line and `details.timings` of a fetched and of a cached call, and one progress
   update per stage run ([progress](#progress)).
 
