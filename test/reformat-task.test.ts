@@ -1,13 +1,14 @@
 /** Reformat task tests (specs/web-fetch.md#tests): the task, standalone and through pi-dent's extension task API. */
 
 import assert from "node:assert/strict";
-import { chmod, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import type { WebConfig } from "../lib/config.ts";
 import { sha256 } from "../lib/cache.ts";
+import { CHANNEL, EXTENSION, type TaskSettlement } from "../lib/extension-task.ts";
 import { createReformatInstance, type ReformatInstance } from "../lib/reformat-task.ts";
 import {
   call,
@@ -20,7 +21,7 @@ import {
   type StubModel,
   type StubReply,
 } from "./helpers.ts";
-import { taskBus, type BusMode } from "./helpers/task-bus.ts";
+import { taskBus, type BusMode, type FakeJob } from "./helpers/task-bus.ts";
 
 const CONFIG: WebConfig = { reformatModel: "stub/fast", diagnostics: [] };
 /** A chunk budget of 80 characters: each block of `body` is a chunk of its own. */
@@ -67,6 +68,45 @@ async function until(check: () => Promise<boolean>, ms = 3000): Promise<void> {
     if (performance.now() > end) throw new Error("the condition was not met in time");
     await sleep(10);
   }
+}
+
+/** Waits until `check` holds, turning the event loop over: for a test under a faked clock. */
+async function flushUntil(check: () => boolean, turns = 1000): Promise<void> {
+  for (let turn = 0; turn < turns; turn += 1) {
+    if (check()) return;
+    await new Promise((next) => setImmediate(next));
+  }
+  throw new Error("the condition was not met in time");
+}
+
+/** One event loop turn, under a faked clock. */
+const turn = (): Promise<void> => new Promise((next) => setImmediate(next));
+
+/** A job of the entry's key, its `run` held open by the test. */
+interface HeldJob extends FakeJob {
+  /** Settles the job, so it leaves the job table and a queued job of the key starts. */
+  readonly release: (value: TaskSettlement) => void;
+}
+
+/**
+ * A job of the entry's key that only settles when the test lets it: it starts at once, so a
+ * `register` of the key while it is stopping is queued behind it.
+ */
+function heldJob(fake: ReturnType<typeof taskBus>, key: string): HeldJob {
+  let release: (value: TaskSettlement) => void = () => {};
+  fake.bus.emit(CHANNEL, {
+    action: "register",
+    extension: EXTENSION,
+    label: "Reformat (stub/fast)",
+    key,
+    run: () =>
+      new Promise<TaskSettlement>((settle) => {
+        release = settle;
+      }),
+  });
+  const job = fake.jobs.at(-1);
+  if (job === undefined) throw new Error("the fake bus registered no job");
+  return Object.assign(job, { release: (value: TaskSettlement) => release(value) });
 }
 
 async function setup(
@@ -279,6 +319,28 @@ test("budget: a model slower than the budget leaves interrupted with its line; a
   assert.equal((await s.meta()).reformat.state, "done");
 });
 
+// specs/web-fetch.md#reformat-task, specs/web-fetch.md#test-seam: the budget is armed in steps, so
+// one above the longest timer does not end the task at once.
+test("budget: a budget above 2147484 s does not end the task before its time", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const s = await setup(t, 1, () => ({ hang: true }));
+  const fake = taskBus(s.stub.registry);
+  const started = await s.go({ timeout: 2_147_485 }, { events: fake.bus });
+  assert.deepEqual(started.details.task, { taskId: "t1", joined: false });
+  const job = fake.jobs[0];
+  assert.ok(job !== undefined);
+  await flushUntil(() => job.progress.length > 0);
+  t.mock.timers.tick(1000);
+  await turn();
+  assert.equal(job.settledAt, 0, "the task runs on a second into its budget of 2147485 s");
+  assert.equal((await s.meta()).reformat.state, "running");
+  // Ended by its job's kill, not by the budget: the stop grace settles it within 1000 ms.
+  const killedAt = fake.kill(job);
+  const settled = await job.settled;
+  assert.equal(settled.status, "cancelled");
+  assert.ok(job.settledAt - killedAt <= 1000);
+});
+
 // specs/web-fetch.md#reformat-task: `session_shutdown` aborts a standalone task.
 test("standalone: session_shutdown with chunks in flight leaves interrupted within 1000 ms", async (t) => {
   const s = await setup(t, 3, () => ({ hang: true }));
@@ -416,6 +478,65 @@ test("refetch: an unchanged extraction keeps the task; a changed one leaves refo
   assert.deepEqual(await readdir(s.dir).then((names) => names.includes("reformat")), false);
 });
 
+// specs/web-fetch.md#reuse: a task of this process for another extraction is stopped, never joined.
+test("refetch: standalone, a running task for the previous extraction is stopped and a new one started", async (t) => {
+  let hang = true;
+  const s = await setup(t, 2, (prompt) => (hang ? { hang: true } : emphasis(prompt)));
+  await s.go();
+  await until(async () => (await s.meta()).reformat?.state === "running");
+  s.server.route("/doc", text(body(3)));
+  await s.go({ action: "fetch", refresh: true });
+  assert.equal((await s.meta()).reformat, null);
+  hang = false;
+  const second = await s.go();
+  assert.deepEqual(second.details.task, { taskId: null, joined: false });
+  assert.ok(
+    second.details.notices.includes(
+      "Reformat task for the previous extraction stopped; a new task started.",
+    ),
+  );
+  await s.instance.idle();
+  const meta = await s.meta();
+  assert.equal(meta.reformat.state, "done");
+  assert.equal(meta.reformat.sourceSha256, meta.extractedSha256);
+  assert.equal(
+    meta.reformat.report,
+    `Reformat of ${s.url} finished: stub/fast: 3 of 3 chunks reformatted. Read ${join(s.dir, "content.md")}.`,
+  );
+});
+
+// specs/web-fetch.md#reuse: a stopped job leaves pi-dent's job table before the new one registers.
+test("refetch: through pi-dent, the previous job is stopped and a new one started after it left", async (t) => {
+  let hang = true;
+  const s = await setup(t, 2, (prompt) => (hang ? { hang: true } : emphasis(prompt)));
+  const fake = taskBus(s.stub.registry);
+  const started = await s.go({}, { events: fake.bus });
+  assert.deepEqual(started.details.task, { taskId: "t1", joined: false });
+  await until(async () => (await s.meta()).reformat?.state === "running");
+  s.server.route("/doc", text(body(3)));
+  await s.go({ action: "fetch", refresh: true });
+  hang = false;
+  const second = await s.go({}, { events: fake.bus });
+  assert.deepEqual(second.details.task, { taskId: "t2", joined: false });
+  assert.ok(
+    second.details.notices.includes(
+      "Reformat task for the previous extraction stopped; a new task started.",
+    ),
+  );
+  const [stopped, next] = fake.jobs;
+  assert.ok(stopped !== undefined && next !== undefined);
+  assert.deepEqual(await stopped.settled, {
+    status: "cancelled",
+    result: `Reformat of ${s.url} cancelled (the extraction was replaced by a newer fetch): 0 of 2 chunks settled, 2 pending. Call WebFetch with action "reformat" again to continue.`,
+  });
+  // The new job starts at once: the stopping one had left the job table before it registered.
+  assert.equal(next.queuedAfter, undefined);
+  assert.equal((await next.settled).status, "completed");
+  const meta = await s.meta();
+  assert.equal(meta.reformat.state, "done");
+  assert.equal(meta.reformat.sourceSha256, meta.extractedSha256);
+});
+
 // specs/web-fetch.md#reuse: registration through pi-dent.
 test("start: a registered task returns at once with its ID and settles completed with its first line", async (t) => {
   const gates = gated();
@@ -457,6 +578,122 @@ test("join: two calls at once give one run, the same task ID and joined", async 
   await fake.jobs[0]?.settled;
   assert.equal(fake.runs(), 1);
   assert.equal(s.stub.prompts.length, 3);
+});
+
+// specs/web-fetch.md#reuse: joins through pi-dent, from a second instance, another model and budget.
+test("join: a second instance and a call with another model and budget join the job with both notices", async (t) => {
+  const gates = gated();
+  const s = await setup(t, 3, gates.reply);
+  const fake = taskBus(s.stub.registry);
+  const first = await s.go({}, { events: fake.bus });
+  assert.deepEqual(first.details.task, { taskId: "t1", joined: false });
+  const same = await s.go({}, { events: fake.bus, instance: createReformatInstance() });
+  assert.deepEqual(same.details.task, { taskId: "t1", joined: true });
+  assert.deepEqual(same.details.notices, []);
+  const other = await s.go(
+    { timeout: 60 },
+    {
+      events: fake.bus,
+      config: { reformatModel: "stub/other", diagnostics: [] },
+      instance: createReformatInstance(),
+    },
+  );
+  assert.deepEqual(other.details.task, { taskId: "t1", joined: true });
+  assert.equal(line(other, "Reformat: "), "Reformat: stub/fast: task t1 joined");
+  assert.ok(
+    other.details.notices.includes(
+      "Reformat by stub/fast already running; stub/other not started.",
+    ),
+  );
+  assert.ok(other.details.notices.includes("Joined task t1; its budget of 900 s is kept."));
+  const labels = fake.requests
+    .filter((request) => request.action === "register")
+    .map((request) => request.label);
+  assert.deepEqual(
+    labels,
+    Array.from({ length: 3 }, () => `Reformat ${s.url} (stub/fast)`),
+  );
+  gates.open(0);
+  gates.open(1);
+  gates.open(2);
+  const settled = await fake.jobs[0]?.settled;
+  assert.equal(settled?.status, "completed");
+  assert.equal(fake.runs(), 1);
+  assert.equal(s.stub.prompts.length, 3);
+});
+
+// specs/web-fetch.md#reformat-progress: a chunk kept as timed out is in the controller's counts.
+test("progress: a timed-out chunk is in the controller's counts and its line", async (t) => {
+  const s = await setup(t, 2, (prompt) =>
+    chunkOf(prompt) === 1 ? { hang: true } : emphasis(prompt),
+  );
+  const fake = taskBus(s.stub.registry);
+  await s.go({}, { events: fake.bus, limits: { chunk: 200 } });
+  const job = fake.jobs[0];
+  assert.ok(job !== undefined);
+  const settled = await job.settled;
+  assert.equal(settled.status, "completed");
+  assert.deepEqual(job.progress.at(-1)?.counts, {
+    total: 2,
+    reformatted: 1,
+    pending: 0,
+    "timed out": 1,
+  });
+  assert.ok(job.progress.some((update) => update.line === "chunk 2 of 2: timed out"));
+  assert.deepEqual((await s.meta()).reformat.kept, { "timed out": 1 });
+});
+
+// specs/web-fetch.md#reuse, pi-dent-agent specs/extension-task-api.md#cancellation: a job cancelled
+// while queued starts no task, so its record must not be joined by a later call.
+test("kill: a queued job cancelled before its run leaves no record, and a later call starts its own task", async (t) => {
+  const s = await setup(t, 2);
+  const fake = taskBus(s.stub.registry);
+  const first = heldJob(fake, s.dir);
+  await turn();
+  fake.kill(first);
+  const queuedCall = await s.go({}, { events: fake.bus });
+  assert.deepEqual(queuedCall.details.task, { taskId: "t2", joined: false });
+  const queued = fake.jobs[1];
+  assert.ok(queued !== undefined);
+  assert.equal(queued.queuedAfter, first);
+  assert.equal(queued.started, false);
+  assert.equal(fake.runs(), 1);
+  // pi-dent cancels the queued job before calling its `run`: it leaves the job table at once.
+  fake.kill(queued);
+  assert.deepEqual(await queued.settled, {
+    status: "cancelled",
+    result: "Extension task cancelled before it started: killed with Task kill",
+  });
+  first.release({ status: "cancelled", result: "stopped" });
+  await first.settled;
+  const again = await s.go();
+  assert.deepEqual(again.details.task, { taskId: null, joined: false });
+  assert.equal(
+    again.details.notices.some((notice) => notice.startsWith("Joined task")),
+    false,
+  );
+  await s.instance.idle();
+  assert.equal((await s.meta()).reformat.state, "done");
+});
+
+// specs/web-fetch.md#reuse, pi-dent-agent specs/extension-task-api.md#joining: a register whose key
+// names only a stopping job is queued behind it.
+test("kill: a call while the entry's job is stopping registers a queued job that runs after it leaves", async (t) => {
+  const s = await setup(t, 2);
+  const fake = taskBus(s.stub.registry);
+  const first = heldJob(fake, s.dir);
+  await turn();
+  fake.kill(first);
+  const result = await s.go({}, { events: fake.bus });
+  assert.deepEqual(result.details.task, { taskId: "t2", joined: false });
+  const queued = fake.jobs[1];
+  assert.ok(queued !== undefined);
+  assert.equal(queued.queuedAfter, first);
+  assert.equal(queued.started, false);
+  assert.equal(fake.runs(), 1);
+  first.release({ status: "cancelled", result: "stopped" });
+  assert.equal((await queued.settled).status, "completed");
+  assert.equal((await s.meta()).reformat.state, "done");
 });
 
 // specs/web-fetch.md#reformat-task: a killed task stops within the stop grace.
@@ -654,4 +891,58 @@ test("timeout-and-cap: a stalled reformat stage serves the entry with the skip n
     ),
   );
   assert.equal(s.stub.prompts.length, 0);
+});
+
+// specs/web-fetch.md#stale-copy, specs/web-fetch.md#reformat-model: a timed-out refetch starts no task.
+test("stale: a refetch that timed out serves the stale copy and starts no task", async (t) => {
+  const s = await setup(t, 1);
+  const before = await s.meta();
+  const result = await s.go({ refresh: true }, { stall: "body", limits: { deadline: 300 } });
+  assert.equal(result.details.status, "stale");
+  assert.ok(result.details.notices.some((notice) => notice.startsWith("Refetch failed (")));
+  assert.ok(result.details.notices.includes("Reformat skipped: the fetch timed out."));
+  assert.equal(result.details.task, null);
+  assert.equal(s.stub.prompts.length, 0);
+  assert.deepEqual((await s.meta()).reformat, before.reformat);
+});
+
+// specs/web-fetch.md#entry-layout, specs/web-fetch.md#reuse: an older object without `state` is `done`.
+test("legacy: a reformat object without state reads as done and is reused with no register", async (t) => {
+  const s = await setup(t, 1);
+  await s.go();
+  await s.instance.idle();
+  const meta = await s.meta();
+  delete meta.reformat.state;
+  await writeFile(join(s.dir, "meta.json"), JSON.stringify(meta));
+  const fake = taskBus(s.stub.registry);
+  const again = await s.go({}, { events: fake.bus });
+  assert.equal(again.details.task, null);
+  assert.deepEqual(fake.actions(), ["probe"]);
+  assert.equal(line(again, "Reformat: "), "Reformat: stub/fast: 1 of 1 chunks reformatted");
+});
+
+// specs/web-fetch.md#kept-chunks, specs/web-fetch.md#reuse: an older `chunk limit` part is `timed out`.
+test("legacy: a part with result chunk limit is read as timed out, so only its chunk is sent again", async (t) => {
+  const s = await setup(t, 2);
+  await s.go();
+  await s.instance.idle();
+  const meta = await s.meta();
+  await rm(join(s.dir, "reformat", "1.json"));
+  meta.reformat.parts[1] = { result: "chunk limit", length: block(1).length };
+  meta.reformat.kept = { "chunk limit": 1 };
+  meta.reformat.reformatted = 1;
+  delete meta.reformat.state;
+  await writeFile(join(s.dir, "meta.json"), JSON.stringify(meta));
+  const shown = await s.go({ action: "fetch" });
+  assert.equal(
+    line(shown, "Reformat: "),
+    "Reformat: stub/fast: 1 of 2 chunks reformatted; 1 kept: timed out 1",
+  );
+  const sent = s.stub.prompts.length;
+  await s.go();
+  await s.instance.idle();
+  assert.deepEqual(s.stub.prompts.slice(sent), [block(1)]);
+  const after = await s.meta();
+  assert.equal(after.reformat.state, "done");
+  assert.equal(after.reformat.reformatted, 2);
 });
