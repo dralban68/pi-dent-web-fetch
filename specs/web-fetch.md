@@ -412,7 +412,7 @@ notice below.
 
 A fetch writes the entry before any reformat task starts; a task writes per
 [task](#reformat-task). A fetch that replaces an entry whose `reformat.sourceSha256` equals the
-new `extractedSha256` keeps `reformat`, `content.md`, `extracted.md` and the chunk files, and
+new `extractedSha256` keeps `reformat`, `contentModel`, `content.md`, `extracted.md` and the chunk files, and
 changes the other fields only; any other replacing fetch sets `reformat` to null and, after
 `meta.json` is written, removes the `reformat` directory. When that removal fails, the call adds
 the notice `Cannot remove <absolute path of the directory>: <reason>.`; the chunk files left are
