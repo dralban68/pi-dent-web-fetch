@@ -71,6 +71,10 @@ bare specifier stated as a string literal in `index.ts` or a file of `lib/` name
 two segments when it starts with `@`, else its first — MUST be declared in `dependencies` or
 `peerDependencies`.
 
+A worker thread of the package gets plain Node, not the host's module loader, and Node does not
+strip TypeScript types under `node_modules`: a worker whose entry is a `.ts` file of an install
+under `node_modules` MUST start with a loader hook, shipped in `lib/`, that strips them.
+
 > Note (non-normative): a specifier that resolves only with the `devDependencies` installed, or
 > a peer entry point the host does not expose, works in a development checkout and fails a clean
 > install, where the `devDependencies` are absent.
@@ -1430,7 +1434,9 @@ A manifest test MUST stage `package.json`, `index.ts` and `lib/` into a temporar
 module through `discoverAndLoadExtensions`, and assert one extension and no load error; the same
 or another test MUST statically scan `index.ts` and the files of `lib/` and assert that every
 bare specifier stated as a string literal — `node:` and relative paths excepted — names a
-package declared in `dependencies` or `peerDependencies`.
+package declared in `dependencies` or `peerDependencies`. A manifest test MUST start the
+extraction worker from a copy of `lib/` installed under a `node_modules` folder and get an
+extraction back.
 
 ## 11. Normative references {#normative-references}
 

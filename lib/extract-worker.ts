@@ -12,6 +12,7 @@ import type { Extracted } from "./extract.ts";
 import type { FallbackKind } from "./fallback.ts";
 import { errorMessage } from "./errors.ts";
 import { stepTimer } from "./timer.ts";
+import { typeStrippingOptions } from "./worker-options.ts";
 
 /** The extraction of a body (specs/web-fetch.md#content): the worker decodes it, then extracts. */
 export interface ExtractRequest {
@@ -105,7 +106,9 @@ export function runInWorker<T>(
   if (signal?.aborted === true) return Promise.resolve({ outcome: "aborted" });
 
   return new Promise<WorkerSettled<T>>((resolve, reject) => {
-    const worker = new Worker(ENTRY);
+    // specs/web-fetch.md#package: installed under node_modules, the entry loads through the
+    // type-stripping hook, since a worker gets plain Node and not the host's loader.
+    const worker = new Worker(ENTRY, typeStrippingOptions(ENTRY));
     let cancelTimer: (() => void) | undefined;
     let settled = false;
 

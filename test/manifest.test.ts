@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
+import { typeStrippingOptions } from "../lib/worker-options.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
@@ -93,11 +94,17 @@ test("2.2 the entry module loads with only the packages of `dependencies` instal
 });
 
 // specs/web-fetch.md#extraction-worker
-test("5.10 the extraction worker entry starts and extracts from a clean install", async (t) => {
-  // specs/web-fetch.md#extraction-worker: the worker loads its entry from the installed package.
+test("5.10 the extraction worker entry starts and extracts when installed under node_modules", async (t) => {
+  // specs/web-fetch.md#extraction-worker, specs/web-fetch.md#package: the worker loads its entry
+  // from the installed package, where Node refuses to strip types under node_modules.
   const stage = stageInstall(t);
-  const entry = pathToFileURL(join(stage, "lib", "extract-worker-entry.ts"));
-  const worker = new Worker(entry);
+  const installed = join(stage, "node_modules", "pi-dent-web-fetch");
+  cpSync(join(stage, "lib"), join(installed, "lib"), { recursive: true });
+  cpSync(join(stage, "package.json"), join(installed, "package.json"));
+  const entry = pathToFileURL(join(installed, "lib", "extract-worker-entry.ts"));
+  // The options extract-worker.ts passes for that entry (plain Node cannot import the installed
+  // .ts module itself, so the repository's worker-options.ts computes them).
+  const worker = new Worker(entry, typeStrippingOptions(entry));
   t.after(() => void worker.terminate());
   const reply = new Promise<unknown>((resolve, reject) => {
     worker.once("message", resolve);
