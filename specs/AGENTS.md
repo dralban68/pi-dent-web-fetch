@@ -12,4 +12,4 @@ the conformance rule. This file holds only this repository's differences from it
 ## Differences
 
 - A length counted in characters counts UTF-16 code units.
-- No term registry: every term is used by one spec and defined where it is first used.
+- Every term is owned by `web-fetch.md` and registered through the `Terms` tool.

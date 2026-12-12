@@ -22,7 +22,8 @@ when a session starts, and its `notify` API shows a message at a level in the UI
 call also says whether the session has a UI (`hasUI`), gives the `notify` API, and gives the
 session's id through `sessionManager.getSessionId()`. `execute` also receives an update callback,
 which can be absent: it takes a partial result (`content` and `details`) and shows it while the
-call runs. The host fires `session_shutdown` before it tears a session down. Its `sendMessage` API
+call runs. The host fires `session_shutdown` before it tears a session down, and awaits the
+extension's handler first. Its `sendMessage` API
 puts a custom message (`customType`, `content`, `display`, `details`) into the session, where the
 model reads it; with the options `deliverAs: "steer"` and `triggerTurn: true` the message reaches a
 running agent before its next model call and starts a turn of an idle one. The host offers an
@@ -81,8 +82,9 @@ The library MUST provide a factory that builds the tool from these options:
 
 A key of `limits` replaces the duration this spec names with that key in code font: `deadline`,
 `fetch`, `idle` and `reserve` ([deadline, cancellation and size cap](#timeout-and-cap)), `chunk`
-([completion](#completion)), `heartbeat` and `orphan` ([task](#reformat-task)). With `stall`, the
-work of the named stage never ends and ignores its signal.
+([completion](#completion)), `heartbeat` ([task](#reformat-task)) and `orphan`
+([reuse and resume](#reuse)). With `stall`, the work of the named stage never ends and ignores its
+signal; for `extract`, that work is the worker's ([extraction worker](#extraction-worker)).
 
 An address in `allowedAddresses`, compared after normalisation to its canonical text form, is
 exempt from [address guard](#address-guard). `env`, `homeDir` and `tmpDir` are the environment, home folder and
@@ -179,37 +181,43 @@ The final URL is the URL of the hop whose response is not a redirect.
 A call runs these stages in this order, `resolve` and `request` once per hop; a stage the call
 does not need does not run:
 
-| Stage     | Work                                                              | Bound                                                                                       |
-| --------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `cache`   | Reading the entry ([entry layout](#entry-layout))                 | the deadline                                                                                |
-| `resolve` | One resolution of a host ([address guard](#address-guard))        | 10 s (`idle`) after it started                                                              |
-| `request` | One hop, from the start of its connection to its response headers | `idle` after it started                                                                     |
-| `body`    | Reading the body of the last hop                                  | `idle` after the last byte received from the network, or after the headers before the first |
-| `extract` | [Content](#content), from character decoding to the extraction    | 2 s (`reserve`) before the deadline                                                         |
-| `write`   | Writing the entry ([writing](#writing))                           | the deadline                                                                                |
+| Stage      | Work                                                                                                                       | Bound                                                                                       |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `cache`    | Reading the configuration, when this call is the first to need it ([configuration](#configuration)), and reading the entry | `idle` after it started                                                                     |
+| `resolve`  | One resolution of a host ([address guard](#address-guard))                                                                 | `idle` after it started                                                                     |
+| `request`  | One hop, from the start of its connection to its response headers                                                          | `idle` after it started                                                                     |
+| `body`     | Reading the body of the last hop                                                                                           | `idle` after the last byte received from the network, or after the headers before the first |
+| `extract`  | [Content](#content), from character decoding to the extraction                                                             | the deadline; `reserve` before it for the worker ([extraction worker](#extraction-worker))  |
+| `write`    | Writing the entry ([writing](#writing))                                                                                    | the deadline                                                                                |
+| `reformat` | Starting the reformat ([request and model](#reformat-model)), from the model's resolution to the task's first write        | the deadline                                                                                |
 
-The deadline is 30 s (`deadline`) after `execute` was called. The `resolve`, `request` and `body`
-stages of all hops MUST also end 20 s (`fetch`) after that moment. Everything a call does before it
-returns is covered by the deadline, except the wait of [following a task](#reformat-progress).
+The deadline is 30 s (`deadline`) after `execute` was called, plus the time spent in the wait of
+[following a task](#reformat-progress). `idle` is 10 s and `reserve` is 2 s. The `resolve`,
+`request` and `body` stages of all hops MUST also end 20 s (`fetch`) after `execute` was called.
+Reading the entry after the wait is the `cache` stage again. Everything a call does before it
+returns belongs to a stage or to the wait.
 
 Each stage's work gets one signal, which fires on the caller's abort signal, at the stage's bound,
 at `fetch` for the three fetch stages, and at the deadline, whichever comes first. When it fires,
-the work MUST stop: the connection is destroyed, a worker is stopped
-([extraction worker](#extraction-worker)), temporary files are removed. Content decoding MUST NOT
-delay this: a `gzip`, `deflate` or `br` body that stalls ends at the `body` bound, and on the abort
-signal, like an unencoded one.
+the work MUST stop: the connection is destroyed, and [extraction worker](#extraction-worker) and
+[writing](#writing) say how a worker and a write stop. Content decoding MUST NOT delay this: a
+`gzip`, `deflate` or `br` body that stalls ends at the `body` bound, and on the abort signal, like
+an unencoded one.
 
 A stage that passes a bound fails the call with the tool error
 `WebFetch: timed out in <stage> after <seconds> s: <canonical URL>`, `<seconds>` being the time
-since `execute` was called, rounded to one decimal place; nothing is written, and
-[stale copy](#stale-copy) applies. PDF extraction keeps its pages instead ([PDF](#pdf)).
+since `execute` was called, rounded to one decimal place, and [stale copy](#stale-copy) applies.
+Three outcomes differ: a worker stopped at its bound leaves the call going on
+([extraction worker](#extraction-worker), [PDF](#pdf)); a cut `write` serves no stale copy
+([writing](#writing)); and a `reformat` stage that passes the deadline does not fail the call
+([request and model](#reformat-model)).
 
 A watchdog covers a stage that does not stop: `execute` MUST settle within 1000 ms after the
-deadline whatever a stage does, one that ignores its signal included, with the timeout error
-naming the stage then running, or the stale copy.
+deadline whatever a stage does, one that ignores its signal included, with the outcome stated
+above for the stage then running.
 
-Within 1000 ms of the caller's abort signal, at any stage, the call ends with the tool error
-`WebFetch: cancelled`, writes nothing and serves no stale copy. A running reformat task goes on
+Within 1000 ms of the caller's abort signal, at any stage or in the wait, the call ends with the
+tool error `WebFetch: cancelled` and serves no stale copy. A running reformat task goes on
 ([task](#reformat-task)).
 
 The response body, counted in bytes after content decoding (`gzip`, `deflate`, `br`), MUST NOT
@@ -313,8 +321,8 @@ One entry per canonical URL, in the directory `<host>/<slug>-<hash>/` under the 
 The extraction is the output of [content](#content), empty when the entry stores a file without text.
 The entry holds these files, the first three in UTF-8:
 
-- `content.md`: the served file; the output of a reformat task that ended `done`
-  ([task](#reformat-task)), else the extraction.
+- `content.md`: the served file; the output of the last reformat task that ended `done` on this
+  extraction ([task](#reformat-task)), else the extraction.
 - `extracted.md`: the extraction, present only when it differs from `content.md`. An entry never
   holds two files with the same text; where `extracted.md` is absent, `content.md` is the
   extraction.
@@ -337,52 +345,75 @@ The entry holds these files, the first three in UTF-8:
 | `fileName`        | string or null | The stored file's name (`file.<ext>`, [stored files](#stored-files)), null when the entry stores no file       |
 | `fileBytes`       | number or null | The stored file's size in bytes, null when the entry stores no file                                            |
 | `extractedSha256` | string         | SHA-256 of the extraction, 64 lowercase hexadecimal digits                                                     |
+| `contentSha256`   | string         | SHA-256 of `content.md`, in the same form                                                                      |
+| `fileSha256`      | string or null | SHA-256 of the stored file, in the same form, null when the entry stores no file                               |
+| `plainText`       | boolean        | `true` when the extraction is the plain-text fallback ([extraction worker](#extraction-worker))                |
 | `reformat`        | object or null | null when no reformat task has started on this extraction; else the object below                               |
 
-| `reformat` field | Type           | Value                                                                                                                                                                            |
-| ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`          | string         | The reformat model string ([request and model](#reformat-model))                                                                                                                 |
-| `sourceSha256`   | string         | `extractedSha256` of the extraction the task reformats                                                                                                                           |
-| `state`          | string         | `running`, `done` or `interrupted` ([task](#reformat-task))                                                                                                                      |
-| `startedAt`      | string         | Time the task started, in the format of `fetchedAt`                                                                                                                              |
-| `progressAt`     | string         | Time the task's last chunk settled; `startedAt` before the first                                                                                                                 |
-| `updatedAt`      | string         | Time the task last wrote `meta.json`                                                                                                                                             |
-| `finishedAt`     | string or null | Time `state` left `running`; null while `running`                                                                                                                                |
-| `chunks`         | number         | Chunk count ([chunks](#chunks))                                                                                                                                                  |
-| `pending`        | number         | Chunks not settled yet; 0 when `done`                                                                                                                                            |
-| `reformatted`    | number         | Chunks that passed the check ([exact-content check](#exact-content-check))                                                                                                       |
-| `kept`           | object         | Chunks kept unreformatted, as a count per reason of [kept chunks](#kept-chunks); only reasons with a count of 1 or more                                                          |
-| `parts`          | array          | One object per chunk, in order: `result`, `pending`, `reformatted` or a reason of [kept chunks](#kept-chunks), and `length`, the characters of that chunk's text in `content.md` |
+| `reformat` field | Type           | Value                                                                                                                                                                                                                                                                                                 |
+| ---------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`          | string         | The reformat model string ([request and model](#reformat-model))                                                                                                                                                                                                                                      |
+| `sourceSha256`   | string         | `extractedSha256` of the extraction the task reformats                                                                                                                                                                                                                                                |
+| `state`          | string         | `running`, `done` or `interrupted` ([task](#reformat-task))                                                                                                                                                                                                                                           |
+| `startedAt`      | string or null | Time the task started, in the format of `fetchedAt`                                                                                                                                                                                                                                                   |
+| `progressAt`     | string or null | Time the task's last chunk settled; `startedAt` before the first                                                                                                                                                                                                                                      |
+| `updatedAt`      | string or null | Time the task last wrote `meta.json`                                                                                                                                                                                                                                                                  |
+| `finishedAt`     | string or null | Time `state` left `running`; null while `running`                                                                                                                                                                                                                                                     |
+| `chunks`         | number         | Chunk count ([chunks](#chunks))                                                                                                                                                                                                                                                                       |
+| `pending`        | number         | Chunks not settled yet; 0 when `done`                                                                                                                                                                                                                                                                 |
+| `reformatted`    | number         | Chunks that passed the check ([exact-content check](#exact-content-check))                                                                                                                                                                                                                            |
+| `kept`           | object         | Chunks kept unreformatted, as a count per reason of [kept chunks](#kept-chunks); only reasons with a count of 1 or more                                                                                                                                                                               |
+| `parts`          | array          | One object per chunk, in order: `result`, `pending`, `reformatted` or a reason of [kept chunks](#kept-chunks), and `length`, the characters of that chunk's text as step 3 of [task](#reformat-task) assembles it: of its chunk file's `text` when `reformatted`, else of the chunk in the extraction |
 
-A `reformat` object without `state`, written by an older version, is read as `done` with `pending`
-0 and the four times null.
+The three times typed string or null are null only in a `reformat` object written by an older
+version. Such an object has no `state`: it is read as `done` with `pending` 0 and `finishedAt`
+null.
 
-An entry exists when `meta.json` and `content.md` exist, the stored file exists when `fileName` is
-set, `meta.json` parses with every field of the stated type, and, when `extracted.md` is absent,
-the SHA-256 of `content.md` equals `extractedSha256`;
-`fileName` and `fileBytes` may also both be absent, for an entry written by an older version.
+An entry exists when `meta.json` parses with every field of the stated type and each file matches
+it: the SHA-256 of `content.md` equals `contentSha256`; `extracted.md`, when present, has the
+SHA-256 `extractedSha256`, and when it is absent `contentSha256` equals `extractedSha256`; and the
+stored file, when `fileName` is set, has the SHA-256 `fileSha256`. The tool MUST check this each
+time it reads an entry. In an entry written by an older version, `fileName` and `fileBytes` can
+both be absent, `plainText` can be absent and is read as `false`, and `contentSha256` and
+`fileSha256` can be absent: a file whose hash is absent is only required to exist, and `content.md`
+is compared with `extractedSha256` when `extracted.md` is absent.
 Otherwise the tool MUST treat the entry as absent, fetch, replace every file, and add the notice
 `The cache entry was unreadable and has been replaced.`
 
 ### 4.3 Writing {#writing}
 
-Each file MUST be written to a temporary file in the entry directory whose name starts with `.`
+Each file MUST be written to a temporary file in its directory whose name starts with `.`
 and ends in `.tmp`, then renamed onto its final name, in the order `file.<ext>` when stored,
 `extracted.md`, `content.md`, `meta.json`; a file whose content does not change is not rewritten.
+`meta.json` is renamed last and holds the hashes of the files renamed before it
+([entry layout](#entry-layout)).
 `extracted.md` is written only when the extraction differs from the `content.md` being written,
 and a present `extracted.md` is removed, after `meta.json` is written, when it would equal
 `content.md`; an entry written by an older version loses its duplicate `extracted.md` the next
 time the tool writes it.
 The stored file is written as bytes, the others as UTF-8 text. A reader never sees a partly
-written file. A fetch writes the entry before any reformat task starts; a task writes per
+written file.
+
+Within one extension instance, the reads and writes of one entry take turns: a write of the
+entry's files, from its first rename to that of `meta.json`, overlaps no other write and no read
+of them, and each `meta.json` write starts from the latest one, so a revalidation and a task lose
+none of each other's fields. A call's turn is released when the call settles, whatever its write
+does then.
+
+A fetch writes the entry before any reformat task starts; a task writes per
 [task](#reformat-task). A fetch that replaces an entry whose `reformat.sourceSha256` equals the
 new `extractedSha256` keeps `reformat`, `content.md`, `extracted.md` and the chunk files, and
 changes the other fields only; any other replacing fetch sets `reformat` to null and, after
-`meta.json` is written, removes the `reformat` directory. Within one extension instance the
-writes to one entry are made one at a time, and each `meta.json` write starts from the latest one,
-so a revalidation and a task lose none of each other's fields. A failed write is the tool error
+`meta.json` is written, removes the `reformat` directory. When that removal fails, the call adds
+the notice `Cannot remove <absolute path of the directory>: <reason>.`; the chunk files left are
+not valid for a later task ([task](#reformat-task)).
+
+A failed write is the tool error
 `WebFetch: cannot write the cache entry <absolute entry path>: <reason>`, after the tool removes
-its temporary files.
+its temporary files. A write cut by its signal ([deadline, cancellation and size cap](#timeout-and-cap))
+starts no further rename and removes its temporary files. A failed or cut write that renamed a
+file leaves the old `meta.json` beside a newer file, so the entry no longer exists
+([entry layout](#entry-layout)) and the next call replaces it.
 
 ### 4.4 Freshness {#freshness}
 
@@ -400,10 +431,11 @@ with no entry fetches without validators. A replaced or new entry is served with
 ### 4.5 Stale copy {#stale-copy}
 
 When an entry exists and the call fails after the cache was read, for any reason in [address guard](#address-guard)
-to [character decoding](#character-decoding), [writing](#writing), [content types](#content-types) or [extraction worker](#extraction-worker) other than cancellation, a timeout or the
+to [character decoding](#character-decoding), [writing](#writing), [content types](#content-types) or [extraction worker](#extraction-worker) other than cancellation; a timeout and the
 watchdog of [deadline, cancellation and size cap](#timeout-and-cap) included, the tool MUST serve the entry unchanged with status
 `stale` and the notice `Refetch failed (<error message>); serving the copy fetched at <fetchedAt>.`
-With no entry, the failure is the tool error itself.
+A write that was cut, or that failed after renaming a file, serves no stale copy
+([writing](#writing)). With no entry or no stale copy, the failure is the tool error itself.
 
 ## 5. Content {#content}
 
@@ -575,13 +607,12 @@ the same input.
 At most the first 100 pages are extracted; a document with more pages gets the notice
 `PDF text extraction stopped at 100 pages.`, and the pages extracted are kept.
 
-Extraction is the `extract` stage of [deadline, cancellation and size cap](#timeout-and-cap) and ends at its bound. PDF.js ignores cancellation, so the extraction runs in a worker
-thread ([extraction worker](#extraction-worker)) that the tool stops at that bound. Past the bound the worker is stopped, the pages extracted
-so far are kept, and the call adds the notice
-`PDF text extraction timed out; the pages extracted so far are kept.`
+Extraction is the `extract` stage of [deadline, cancellation and size cap](#timeout-and-cap) and
+runs in a worker thread ([extraction worker](#extraction-worker)), because PDF.js ignores
+cancellation. When the worker is stopped at its bound, the pages extracted so far are kept, and the
+call adds the notice `PDF text extraction timed out; the pages extracted so far are kept.`
 
-On the call's abort signal the worker is stopped, nothing is written, and the call ends with the
-tool error `WebFetch: cancelled`. When the document does not parse, or the worker fails, the file
+When the document does not parse, or the worker fails, the file
 is kept, the extraction is empty, and the call adds the notice
 `PDF text extraction failed (<reason>); the file is kept without text.` These are not tool errors.
 When no page yields text, for example a scanned PDF, the file is kept, the extraction is empty, and
@@ -625,11 +656,38 @@ runs, the abort signal, the bounds and the watchdog of
 [deadline, cancellation and size cap](#timeout-and-cap) and the progress updates take effect
 within 1000 ms. The extraction a worker returns is the one the same input gives on any thread.
 
-The tool stops the worker at the `extract` bound and on the abort signal. For HTML, Markdown and
-plain text, a stopped worker yields no extraction: the call fails with the timeout error or
-`WebFetch: cancelled`. A worker that cannot start, throws or exits on its own fails the call with
-the tool error `WebFetch: extracting <final URL> failed: <reason>`; for a PDF, [PDF](#pdf) states
-both outcomes instead. Data text ([data text](#data-text)) needs no worker.
+The tool MUST stop the worker `reserve` before the deadline, and on the abort signal. A worker
+that cannot start, throws or exits on its own fails the call with the tool error
+`WebFetch: extracting <final URL> failed: <reason>`; for a PDF, [PDF](#pdf) states that outcome
+and that of a worker stopped at its bound instead. Data text ([data text](#data-text)) needs no
+worker.
+
+For HTML, Markdown and plain text, a worker stopped at its bound makes the plain-text fallback the
+extraction: the call goes on with it, with a null title and `plainText` `true`
+([entry layout](#entry-layout)), and adds the notice
+`Extraction timed out after <seconds> s; served plain text without structure. Text the page hides can be included.`,
+`<seconds>` as in [deadline, cancellation and size cap](#timeout-and-cap). The fallback is
+computed from the decoded body with no document built, each step in time linear in the body's
+length, in this order:
+
+1. Each `<!--` up to the next `-->` is removed; then each opening tag of `script`, `style`,
+   `noscript`, `template`, `head`, `title`, `svg`, `iframe`, `object`, `textarea` or `select`
+   (`<`, the name, then white space, `/` or `>`; ASCII case-insensitive) up to and including the
+   next closing tag of that name. What is not closed runs to the end of the body.
+2. Each remaining tag, a `<` followed by an ASCII letter, `/`, `!` or `?`, up to the next `>` or
+   the end of the body, is replaced: by a line feed when its name is `address`, `article`,
+   `aside`, `blockquote`, `br`, `dd`, `div`, `dl`, `dt`, `figure`, `footer`, `h1` to `h6`,
+   `header`, `hr`, `li`, `main`, `nav`, `ol`, `p`, `pre`, `section`, `table`, `tr` or `ul`; by a
+   space when it is `td` or `th`; else by nothing.
+3. The character references `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` and `&nbsp;`, and the
+   numeric ones (`&#<decimal>;`, `&#x<hexadecimal>;`) of a Unicode scalar value, are decoded once;
+   any other is kept as written.
+4. Text cleaning ([text cleaning](#text-cleaning)) is applied as to plain text; then each run of
+   spaces and tabs becomes one space, each line is trimmed, each run of empty lines becomes one,
+   and the result is trimmed and, when not empty, ends with one line feed.
+
+The fallback applies no rule of [hidden elements](#hidden-elements) ([known limits](#known-limits)).
+A fallback not done at the deadline is the timeout error naming `extract`.
 
 ## 6. Sanitizer {#sanitizer}
 
@@ -724,6 +782,10 @@ load) cannot be computed without a CSS engine. The tokens of [hidden-content tok
 approximation; text hidden by any other class is kept. Content of a closed `details` element and
 `alt` text are kept, because a reader can see them.
 
+The plain-text fallback ([extraction worker](#extraction-worker)) removes only the elements its
+step 1 names: text hidden by an attribute, a style or a class is kept, and the call's notice says
+so.
+
 In a PDF, text hidden by its colour, white on white for example, is kept: checking colour needs
 rendering, which the tool does not do. Text in annotations and form fields is not extracted.
 
@@ -745,16 +807,25 @@ inventory `modelRegistry.getAll()` and the `modelClasses` value of the configura
 Its reasoning level is the resolved thinking level. Each call resolves it anew.
 `modelClasses` diagnostics are pi-dent's; this extension reports none.
 
-When the reformat is requested and cannot start, the tool MUST serve the entry as [cache](#cache) left it
-and add the notice `Reformat skipped: <reason>.`, the reasons being:
+A call that requests the reformat runs the `reformat` stage
+([deadline, cancellation and size cap](#timeout-and-cap)) once [cache](#cache) has produced the
+entry to serve, with any status: first the checks of the table below, then the case of
+[reuse and resume](#reuse). When the reformat cannot start, the tool MUST serve the entry as
+[cache](#cache) left it and add the notice `Reformat skipped: <reason>.`, with the first reason
+that applies, in this order:
 
-| Case                                       | `<reason>`                                                     |
-| ------------------------------------------ | -------------------------------------------------------------- |
-| `web.reformatModel` absent                 | `no reformat model is configured (web.reformatModel)`          |
-| Parsing or resolution fails                | `reformat model <string> cannot be resolved: <error message>`  |
-| `hasConfiguredAuth` is false for the model | `reformat model <string> has no configured auth`               |
-| The extraction is empty                    | `the page has no text`                                         |
-| The task's first write fails               | `cannot write the cache entry <absolute entry path>: <reason>` |
+| Case                                                  | `<reason>`                                                     |
+| ----------------------------------------------------- | -------------------------------------------------------------- |
+| The call serves the stale copy after a timeout        | `the fetch timed out`                                          |
+| `web.reformatModel` absent                            | `no reformat model is configured (web.reformatModel)`          |
+| Parsing or resolution fails                           | `reformat model <string> cannot be resolved: <error message>`  |
+| `hasConfiguredAuth` is false for the model            | `reformat model <string> has no configured auth`               |
+| The extraction is empty                               | `the page has no text`                                         |
+| The stage passes the deadline                         | `timed out in reformat after <seconds> s`                      |
+| The task's first write ([task](#reformat-task)) fails | `cannot write the cache entry <absolute entry path>: <reason>` |
+
+In the first case the stage does not run. In the last two no task starts: a task exists once its
+first write is done.
 
 ### 7.2 Reuse and resume {#reuse}
 
@@ -762,17 +833,21 @@ A `reformat` whose `state` is `running` is orphaned when its `updatedAt` is more
 (`orphan`) old and its task does not run in this extension instance; wherever this spec reads a
 state, an orphaned one counts as `interrupted`.
 
-After [cache](#cache) has produced the entry to serve, with any status, a call that requests the
-reformat compares the entry's `reformat` with the reformat model string and `extractedSha256`,
-and the first case that holds applies:
+Within one extension instance at most one task runs per entry. A call that requests the reformat
+and passed the checks of [request and model](#reformat-model) compares the entry's `reformat`
+with the reformat model string and `extractedSha256`. It chooses the case in the entry's turn
+([writing](#writing)), the turn of the task's first write, and a task of this instance that runs
+for the entry counts as case 1. The first case that holds applies:
 
-1. `state` is `running`, whatever the model: no task starts; the call serves the entry, and the
-   running task goes on.
+1. `state` is `running`: no task starts; the call serves the entry, and the running task goes on.
+   When that task's `model` is not the call's reformat model string, the call adds the notice
+   `Reformat by <the task's model> already running; <the call's reformat model string> not started.`
 2. Same `model` and `sourceSha256`, `state` `done`, and no part with result `model error` or
    `timed out`: the entry is reused, with no task and no completion.
 3. Otherwise a task starts ([task](#reformat-task)). It sends only the chunks that have no valid
    chunk file, so an interrupted task is resumed, and a retry sends only the chunks lost to
-   `model error` or `timed out`. A check failure is final for that model and that extraction.
+   `model error` or `timed out`. An entry reformatted by an older version has no chunk file, so
+   every chunk is sent. A check failure is final for that model, that extraction and that chunk.
 
 The reformat uses no network access other than the completions. A call that does not request the
 reformat starts no task and serves the entry as stored.
@@ -787,7 +862,9 @@ budget (inclusive); a block beginning with a heading line (`#` to `######` follo
 starts a new chunk when the current one is at least half the budget long. A block longer than the
 budget is a chunk of its own, sent to no model and kept with reason `too long`.
 
-Chunks are started in order, and at most 4 completions run at a time. At most 32 chunks are sent;
+A task starts its chunks in order. At most 4 completions run at a time per extension instance,
+over all its tasks; a chunk waiting for a place is `pending`, and places go to the task that
+started first. At most 32 chunks of a task are sent;
 every later chunk is kept with reason `chunk limit`. The reformatted `content.md` is every chunk,
 reformatted or kept, in order, joined by an empty line, with one line feed at the end.
 
@@ -882,11 +959,12 @@ the first reason that applies, in this order:
 ### 7.7 Task {#reformat-task}
 
 A reformat task reformats one entry's extraction with one model. The call that starts it does not
-wait for it: before returning, the call splits the extraction ([chunks](#chunks)), writes
-`meta.json` with `reformat` in `state` `running`, and starts the completions
-([completion](#completion)). In that first write a chunk kept as `too long` or `chunk limit` has
-that result, a chunk with a valid chunk file has the file's result, and every other chunk is
-`pending`.
+wait for it: in its `reformat` stage the call splits the extraction ([chunks](#chunks)) and makes
+the task's first write, `meta.json` with `reformat` in `state` `running`; the task then starts its
+completions ([completion](#completion)). In that first write a chunk kept as `too long` or
+`chunk limit` has that result, a chunk with a valid chunk file has the file's result, and every
+other chunk is `pending`. When that leaves no chunk `pending`, the call makes the write of step 3
+below instead, in the same stage: it returns the state `done`, and nothing is announced.
 
 A chunk settles when it is reformatted or kept ([kept chunks](#kept-chunks)). The chunk file
 `reformat/<n>.json`, `<n>` being the chunk's 0-based index in decimal, is a JSON object:
@@ -895,41 +973,53 @@ A chunk settles when it is reformatted or kept ([kept chunks](#kept-chunks)). Th
 | -------------- | -------------- | --------------------------------------------------------------------------------------------- |
 | `model`        | string         | The task's reformat model string                                                              |
 | `sourceSha256` | string         | The task's `sourceSha256`                                                                     |
+| `chunkSha256`  | string         | SHA-256 of the chunk's text in the extraction, in the form of `extractedSha256`               |
 | `result`       | string         | `reformatted`, `truncated`, `empty output`, `code changed`, `links changed` or `text changed` |
 | `text`         | string or null | The processed output ([completion](#completion)) when `reformatted`, else null                |
 
-A chunk file is valid for a task when it parses with these types and its `model` and
-`sourceSha256` equal the task's; any other is ignored and overwritten. A chunk settled as
-`timed out` or `model error` gets no file.
+A chunk file is valid for a task when it parses with these types, its `model` and `sourceSha256`
+equal the task's, and its `chunkSha256` is that of the task's chunk `<n>`. Any other is not used,
+and is overwritten when its chunk settles with a file. When a file does not parse with these
+types, the starting call adds the notice `Unreadable reformat chunk files ignored: <count>.` A
+chunk settled as `timed out` or `model error` gets no file.
 
 The task writes, each file per [writing](#writing):
 
-1. When a chunk settles with a result of the table: its chunk file, then `meta.json` with the new
-   `parts`, counts, `progressAt` and `updatedAt`. A chunk counts as settled in `meta.json` only
-   after its file is written.
+1. When a chunk settles: its chunk file, when its result is one of the table, then `meta.json`
+   with the new `parts`, counts, `progressAt` and `updatedAt`. A chunk counts as settled in
+   `meta.json` only after its file is written.
 2. At least every 30 s (`heartbeat`) while it runs: `meta.json` with a new `updatedAt`.
-3. When no chunk is `pending`: `content.md` ([chunks](#chunks)), each reformatted chunk's text
-   taken from its chunk file, then `meta.json` with `state` `done` and `finishedAt`. The task has
-   then ended.
+3. When no chunk is `pending`: `extracted.md` and `content.md` ([chunks](#chunks)), each
+   reformatted chunk's text taken from its chunk file, then `meta.json` with `state` `done`,
+   `finishedAt` and the new `contentSha256`. The task has then ended.
 
-A task whose model differs from the entry's `reformat.model` writes `content.md` back to the
-extraction in its first write. Until step 3 a task writes `content.md` in no other case: it stays
-the extraction, or the output of an earlier task of the same model, so a reader never sees a
-partly assembled file. After step 3, `content.md` holds every chunk, each one either reformatted
-and checked or as extracted.
+Before step 3 a task writes neither `content.md` nor `extracted.md`: `content.md` stays the
+extraction, or the output of an earlier task, so a reader never sees a partly assembled file.
 
 A task ends early, its completions aborted and their chunks left `pending`, in these cases:
 
-| Case                                                                     | State left                                                            | Announced ([following a task](#reformat-progress))                      |
-| ------------------------------------------------------------------------ | --------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| The host fires `session_shutdown`                                        | `interrupted`, with `finishedAt`                                      | no                                                                      |
-| A fetch replaces the entry with another extraction ([writing](#writing)) | `reformat` null, as that fetch wrote it; the task writes nothing more | `stopped: the entry was replaced by a newer fetch`                      |
-| A write of the task fails                                                | `interrupted` when that write succeeds, else `running` until orphaned | `stopped: cannot write the cache entry <absolute entry path>: <reason>` |
-| The process dies                                                         | `running` until orphaned ([reuse and resume](#reuse))                 | no                                                                      |
+| Case                                                                     | State left                                                                                               | Announced ([following a task](#reformat-progress))                      |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| The host fires `session_shutdown`                                        | `interrupted`, with `finishedAt`, written before the extension's handler returns                         | no                                                                      |
+| A fetch replaces the entry with another extraction ([writing](#writing)) | `reformat` null, as that fetch wrote it; the task writes nothing more                                    | `stopped: the entry was replaced by a newer fetch`                      |
+| A write of the task fails                                                | The task then writes `meta.json` with `interrupted`; when that write fails too, `running` until orphaned | `stopped: cannot write the cache entry <absolute entry path>: <reason>` |
+| The process dies                                                         | `running` until orphaned ([reuse and resume](#reuse))                                                    | no                                                                      |
 
 In each case the chunk files written stay, so a later call with `reformat` `true` resumes from
 them ([reuse and resume](#reuse)). The extension MUST handle `session_shutdown` for every task of
 its instance.
+
+Two failures have no other outlet and are reports. The extension MUST send a report through
+`notify` at level `warning`, as `pi-dent-web-fetch: <report>`, when the call that started the task
+had a UI:
+
+| Failure                                                       | `<report>`                                                              |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `sendMessage` throws ([following a task](#reformat-progress)) | `reformat of <canonical URL> ended, but announcing it failed: <reason>` |
+| The `interrupted` write at `session_shutdown` fails           | `cannot record the interrupted reformat of <canonical URL>: <reason>`   |
+
+The first is also a notice, `Reformat task: <report>.`, of the next call of this instance for the
+URL, once. After the second the state stays `running` until orphaned.
 
 ### 7.8 Following a task {#reformat-progress}
 
@@ -943,11 +1033,12 @@ A call that returns the state `interrupted` adds the notice
 
 With `wait` above 0, a call that would return while the state is `running` waits instead until the
 state is no longer `running`, `wait` seconds have passed since the waiting began, or its abort
-signal fires, and then serves the entry as it is then. It returns within 1000 ms of the first of
-these. After `wait` seconds it adds, before the notice above, the notice
-`Reformat still running after <wait> s.`; on the abort signal it ends with the tool error
-`WebFetch: cancelled`, and the task goes on. While it waits, each change of the settled count is
-a progress update ([progress](#progress)).
+signal fires. It then reads the entry again, a `cache` stage
+([deadline, cancellation and size cap](#timeout-and-cap)), and serves it as it is then. The wait
+ends within 1000 ms of the first of these. After `wait` seconds the call adds, before the notice
+above, the notice `Reformat still running after <wait> s.`; on the abort signal it ends with the
+tool error `WebFetch: cancelled`, and the task goes on. While it waits, each change of the settled
+count is a progress update ([progress](#progress)).
 
 When a task ends `done`, or early with an announcement ([task](#reformat-task)), the extension
 MUST send one custom message through `sendMessage`, with `customType` `web-fetch-reformat`,
@@ -956,8 +1047,9 @@ MUST send one custom message through `sendMessage`, with `customType` `web-fetch
 entry's), and as `content` the text
 `WebFetch: reformat of <canonical URL> finished: <reformat state>. Read <display path of content.md>.`
 or `WebFetch: reformat of <canonical URL> <stopped text>.`, display paths being relative to the
-cwd of the call that started the task. The message is not sent when a waiting call of this
-instance returns that final state.
+cwd of the call that started the task. The message is not sent when a call of this instance that
+waited for the task returns a result showing that final state; a call whose wait ended by its
+abort signal or after `wait` seconds, or that fails, does not hold the message back.
 
 > Note (non-normative): the host has no background-task registry for extensions, so the entry is
 > the handle, and `sendMessage` is the one way to tell an agent that did not wait. `steer` with
@@ -1011,6 +1103,7 @@ Title: <title, or (none)>
 URL: <final URL>
 Fetched at: <fetchedAt>
 Length: <length of content.md> characters
+Extraction: plain text (the structured extraction timed out; refresh to retry)
 Reformat: <reformat state>
 Timings: <timings>
 <each notice, one per line, in the order raised>
@@ -1021,7 +1114,8 @@ Timings: <timings>
 
 The `Path:` line is present only when `content.md` is under cwd ([location](#cache-location)). The `Extracted:` line is present only when the entry holds `extracted.md`. The `File:`, `Absolute
 file:` and `File type:` lines are present only when the entry stores a file ([stored files](#stored-files)); `File:` gives
-the display path ([location](#cache-location)), so it is absolute when the file is outside cwd.
+the display path ([location](#cache-location)), so it is absolute when the file is outside cwd. The `Extraction:` line is present
+only when the entry's `plainText` is `true`.
 
 `<status>` is `fetched`, `cached`, `revalidated` or `stale`. `<reformat state>` is, by the entry's
 `reformat` when the call returns, an orphaned task counting as `interrupted` ([reuse and resume](#reuse)),
@@ -1035,7 +1129,7 @@ and `<settled>` being `chunks` minus `pending`:
 | `state` `done`        | `<model>: <reformatted> of <chunks> chunks reformatted`, followed, when chunks were kept, by `; <n> kept: ` and each reason with its count (`<reason> <count>`) in the order of [kept chunks](#kept-chunks), joined by `, ` |
 
 `<timings>` is, for each stage of [deadline, cancellation and size cap](#timeout-and-cap) that ran,
-in that section's order, `<stage> <ms> ms`, the stage's time in whole milliseconds, summed over
+`reformat` included, in that section's order, `<stage> <ms> ms`, the stage's time in whole milliseconds, summed over
 its runs; then `wait <ms> ms` when the call waited ([following a task](#reformat-progress)); then
 `total <ms> ms`, the time since `execute` was called; all joined by `, `. The preview is the first 4000 characters of `content.md`,
 shortened by one when the cut would split a surrogate pair; the last line is present only when
@@ -1049,7 +1143,7 @@ sentence the tool adds to state a fallback or a recovered problem.
 [location](#cache-location)), `absolutePath`, `cacheDir` (the absolute cache directory),
 `url`, `canonicalUrl`, `finalUrl`, `title` (string or null), `fetchedAt`, `length` (number),
 `previewLength` (number), `reformat` (the entry's `reformat`, [entry layout](#entry-layout)), `metaPath` (the display path of
-`meta.json`), `timings` (an object with one number of milliseconds per name of the `Timings:`
+`meta.json`), `plainText` (the entry's), `timings` (an object with one number of milliseconds per name of the `Timings:`
 line), `notices` (array of
 the notice strings) and `file`, null when the entry stores no file, else an object with `path` and
 `absolutePath` (the stored file's display and absolute paths), `contentType` (the value as
@@ -1058,7 +1152,8 @@ received) and `bytes` (its size, `fileBytes` of [entry layout](#entry-layout)).
 ### 9.3 Rendering {#rendering}
 
 `renderCall` shows `WebFetch` and the `url` parameter; `renderResult` shows the status and the
-relative path, or the error message.
+relative path, or the error message; for a partial result ([progress](#progress)) it shows the
+result's text.
 
 ### 9.4 Progress {#progress}
 
@@ -1070,9 +1165,6 @@ When the update callback is present, the tool MUST call it:
 - while a call waits ([following a task](#reformat-progress)), when the waiting begins and at each
   change of the settled count, with the text `WebFetch: reformat <settled> of <chunks> chunks` and
   `details` `{ "stage": "wait", "elapsedMs": <ms> }`.
-
-Every tool error of a timeout names its stage ([deadline, cancellation and size cap](#timeout-and-cap)), and every limit that
-cut or refused something is a notice, a kept-chunk reason or a tool error ([text](#result-text)).
 
 ## 10. Tests {#tests}
 
@@ -1104,7 +1196,11 @@ Entry tests MUST cover: an unreformatted entry holding no `extracted.md`; a refo
 holding both files, and a refetch that makes them equal again removing `extracted.md`; an entry of
 an older version with two equal files losing `extracted.md` when rewritten; an entry whose
 `extracted.md` was deleted served from cache; and one whose `content.md` no longer matches
-`extractedSha256` with `extracted.md` absent treated as unreadable. A page whose extraction holds
+`extractedSha256` with `extracted.md` absent treated as unreadable; an entry whose `content.md`,
+`extracted.md` or stored file no longer matches its hash in `meta.json`, each treated as
+unreadable; an entry of an older version without `contentSha256` served from cache; and a
+refetch whose write is cut after its first rename, which fails with the timeout error, serves no
+stale copy and leaves an entry the next call replaces. A page whose extraction holds
 only its title MUST get the notice of [title](#title).
 
 Cache location tests MUST set `env`, `homeDir` and `tmpDir` through the seam of [test seam](#test-seam), and
@@ -1133,8 +1229,12 @@ unrelated line before it.
 Deadline tests MUST set `limits` through the seam so that they run in under 5 s each, and cover:
 
 - the deadline invariant: for each stage of [deadline, cancellation and size cap](#timeout-and-cap), a call with `stall` set to it
-  settles within `deadline` plus 1000 ms, with the timeout error naming that stage when no entry
-  exists or the stage is `cache`, else with status `stale` and the `Refetch failed` notice;
+  settles within `deadline` plus 1000 ms: for `extract`, with the plain-text fallback and its
+  notice; for `reformat`, with the entry and the `Reformat skipped` notice of a timeout, and no
+  task; for `cache` and `write`, and for the others when no entry exists, with the timeout error
+  naming that stage; else with status `stale` and the `Refetch failed` notice;
+- a call whose fetch timed out and that serves the stale copy, with `reformat` `true`: no task and
+  the skip notice;
 - a gzip-encoded body whose server sends its headers and first bytes and then nothing, ended at
   the `idle` bound with the error naming `body`, and ended within 1000 ms by the abort signal;
 - a resolution, a hop that sends no headers, and an unencoded body that stalls, each ended at its
@@ -1142,23 +1242,35 @@ Deadline tests MUST set `limits` through the seam so that they run in under 5 s 
 - the `Timings:` line and `details.timings` of a fetched and of a cached call, and one progress
   update per stage run ([progress](#progress)).
 
-Extraction worker tests MUST cover: a page of deeply nested elements whose extraction outlasts the
-`extract` bound, failing with the timeout error naming `extract` within `deadline` plus 1000 ms,
-with nothing written; the same page ended within 1000 ms by the abort signal; a timer of the test
-firing on time while an extraction runs; a Markdown body with embedded HTML extracted to the same
-text as before; and a failing worker's tool error.
+Extraction worker tests MUST cover: a page of deeply nested elements whose extraction outlasts
+the `extract` bound, served within `deadline` plus 1000 ms with status `fetched`, the fallback
+notice, the `Extraction:` line and `plainText` `true`, its visible text present and the content of
+a `script` and of a comment absent; a cached call for that entry showing the `Extraction:` line;
+the fallback of a fixed body exercising each of its steps; the same page ended within 1000 ms by
+the abort signal; a timer of the test firing on time while an extraction runs; a Markdown body
+with embedded HTML extracted to the same text as before; and a failing worker's tool error.
 
 Reformat task tests MUST cover:
 
 - a model that never answers: the call returns the extraction within `deadline`, with state
   `running`, and the task ends `done` with every sent chunk `timed out`, within the `chunk` limit
   times the number of chunks sent, divided by 4 and rounded up, plus 1000 ms;
-- at most 4 completions running at once, over 9 chunks;
+- at most 4 completions running at once, over 9 chunks of one task and over two tasks;
 - progress: after each settled chunk, its chunk file exists and `meta.json` shows the new counts
-  and `progressAt`, while `content.md` is still the extraction; then `done`, the assembled
-  `content.md` and one announcement with its exact text;
-- `wait`: a call that returns the settled state with no announcement, its progress updates, and
-  one that returns after `wait` seconds with the still-running notice;
+  and `progressAt`, a `timed out` chunk included, while `content.md` is still the extraction; then
+  `done`, the assembled `content.md` and one announcement with its exact text;
+- `wait`: a call that returns the settled state with no announcement, its progress updates, one
+  that returns after `wait` seconds with the still-running notice, and one aborted while waiting,
+  after which the announcement is sent; a waiting call that outlasts `deadline`;
+- two calls at once for one URL, both with `reformat` `true`: one task, each chunk sent once, one
+  announcement;
+- a task with nothing pending, every chunk having a valid file: `done` when the call returns, no
+  completion and no announcement;
+- chunk files: one whose `chunkSha256` differs from its chunk's is not used and its chunk is sent
+  again; one that does not parse gives the notice;
+- the notice of a call that requests another model while a task runs;
+- reports: a `sendMessage` that throws, and a failing `interrupted` write at `session_shutdown`,
+  each reported through `notify`, the first also as a notice of the next call;
 - interruption: `session_shutdown` with chunks in flight leaves `interrupted` and the settled
   chunk files; a new tool instance then sends only the chunks without a file; the same for an
   orphaned `running` entry whose `updatedAt` is older than `orphan`;
@@ -1195,18 +1307,22 @@ package declared in `dependencies` or `peerDependencies`.
 - The `modelClasses` mapping is read at this extension's first `session_start`, not shared with
   pi-dent's boot snapshot, so after a configuration change the two can differ until reload.
 - A BOM is not considered in character decoding.
-- Two calls for one URL at once both fetch; the later rename wins per file, so `content.md` and
-  `meta.json` can briefly come from different calls. Writes to one entry are ordered within one
-  extension instance only: two processes sharing a cache directory can overwrite each other's
-  `meta.json`, and both can take over one orphaned task.
-- A reformat task stops early only at `session_shutdown` or when its entry is replaced; a call
-  cannot cancel one.
-- A task uses the `modelRegistry` of the call that started it after that call returned; the host
-  states no lifetime for it. A failing `sendMessage` is not reported.
-- A page whose extraction passes the `extract` bound is not served; no cheaper extraction is tried.
-- A stage that ignores its signal can go on after the watchdog settled the call, so a rename in
-  flight can still land; the system resolver cannot be cancelled.
-- The bounds are fixed: no parameter or setting changes them.
+- Two calls for one URL at once both fetch, and the later write replaces the earlier. Reads and
+  writes of one entry take turns within one extension instance only: with two processes sharing a
+  cache directory, a reader can find an entry between two renames and replace it as unreadable,
+  the processes can overwrite each other's `meta.json`, and both can take over one orphaned task.
+- A cut write over an entry of an older version that holds `extracted.md` is not detected, because
+  its `meta.json` has no `contentSha256`.
+- A call cannot cancel a reformat task.
+- A task uses the `modelRegistry`, the `hasUI` flag and the `notify` API of the call that started
+  it after that call returned; the host states no lifetime for them.
+- A report of [task](#reformat-task) reaches nobody when the session has no UI and no later call
+  of the instance asks for the URL; `meta.json` still shows the task's state.
+- The host's documentation does not say that it awaits `session_shutdown` handlers, or for how
+  long; its version 1.5.2 awaits them. Under a host that does not, the `interrupted` write can be
+  lost, and the task counts as orphaned instead.
+- A stage that ignores its signal can go on after the watchdog settled the call, and a rename in
+  flight when a write is cut can still land; the system resolver cannot be cancelled.
 - Text hidden by a foreground colour equal to the background colour is kept.
 - The reformat model's output differs between runs, so `content.md` is not deterministic;
   the extraction is.
