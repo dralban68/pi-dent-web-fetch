@@ -43,6 +43,9 @@ test("4.3 an older entry with two equal files loses extracted.md when rewritten"
   await writeFile(join(dir, "extracted.md"), await readFile(join(dir, "content.md"), "utf8"));
   const meta = JSON.parse(await readFile(join(dir, "meta.json"), "utf8"));
   meta.fetchedAt = "2020-01-01T00:00:00.000Z";
+  // An entry of an older version: it has no hash of content.md or of a stored file.
+  delete meta.contentSha256;
+  delete meta.fileSha256;
   await writeFile(join(dir, "meta.json"), `${JSON.stringify(meta, null, 2)}\n`);
   const again = await call(cwd, { url: `${server.origin}/doc` });
   assert.equal(again.details.status, "fetched");
@@ -80,6 +83,42 @@ test("4.2 without extracted.md, a content.md that no longer matches extractedSha
     { config: REFORMAT, registry },
   );
   await rm(join(cwd, reformatted.details.extractedPath), { force: true });
+  const again = await call(cwd, { url: `${server.origin}/doc` });
+  assert.equal(again.details.status, "fetched");
+  assert.ok(
+    again.details.notices.includes("The cache entry was unreadable and has been replaced."),
+  );
+});
+
+test("4.2 a content.md that no longer matches contentSha256 is unreadable", async (t) => {
+  const server = await startServer(t);
+  const cwd = await tempDir(t);
+  server.route("/doc", text(SOURCE));
+  const { registry } = stubRegistry(() => ({ text: VALID }));
+  const reformatted = await call(
+    cwd,
+    { url: `${server.origin}/doc` },
+    { config: REFORMAT, registry },
+  );
+  await writeFile(join(cwd, reformatted.details.path), "rewritten by hand\n");
+  const again = await call(cwd, { url: `${server.origin}/doc` });
+  assert.equal(again.details.status, "fetched");
+  assert.ok(
+    again.details.notices.includes("The cache entry was unreadable and has been replaced."),
+  );
+});
+
+test("4.2 an extracted.md that no longer matches extractedSha256 is unreadable", async (t) => {
+  const server = await startServer(t);
+  const cwd = await tempDir(t);
+  server.route("/doc", text(SOURCE));
+  const { registry } = stubRegistry(() => ({ text: VALID }));
+  const reformatted = await call(
+    cwd,
+    { url: `${server.origin}/doc` },
+    { config: REFORMAT, registry },
+  );
+  await writeFile(join(cwd, reformatted.details.extractedPath), "rewritten by hand\n");
   const again = await call(cwd, { url: `${server.origin}/doc` });
   assert.equal(again.details.status, "fetched");
   assert.ok(

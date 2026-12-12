@@ -11,12 +11,12 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import {
+  CacheWriteError,
   NOTICE_UNREADABLE,
   KEPT_REASONS,
   entryPaths,
   filePath,
   readEntry,
-  serializeMeta,
   sha256,
   writeEntryFiles,
   type Entry,
@@ -221,11 +221,12 @@ async function fetchAndStore(
   const now = new Date().toISOString();
   if (response.status === 304 && previous !== undefined) {
     const meta: Meta = { ...previous.meta, fetchedAt: now };
-    await writeEntryFiles(location, paths, {
+    const written = await writeEntryFiles(location, paths, {
       extracted: previous.extracted,
       content: previous.content,
-      meta: serializeMeta(meta),
+      meta,
     });
+    notices.push(...written.notices);
     return { entry: { ...previous, meta }, status: "revalidated" };
   }
   const kind = contentKind(response.contentType, response.finalUrl);
@@ -267,12 +268,13 @@ async function fetchAndStore(
       extractedSha256: sha256(markdown),
       reformat: null,
     };
-    await writeEntryFiles(location, paths, {
+    const stored = await writeEntryFiles(location, paths, {
       file: [filePath(paths.dir, fileName), response.body],
       extracted: markdown,
       content: markdown,
-      meta: serializeMeta(meta),
+      meta,
     });
+    notices.push(...stored.notices);
     return { entry: { meta, extracted: markdown, content: markdown }, status: "fetched" };
   }
   const decoded = decodeBody(response.body, response.contentType, kind);
@@ -295,11 +297,12 @@ async function fetchAndStore(
     extractedSha256: sha256(result.markdown),
     reformat: null,
   };
-  await writeEntryFiles(location, paths, {
+  const stored = await writeEntryFiles(location, paths, {
     extracted: result.markdown,
     content: result.markdown,
-    meta: serializeMeta(meta),
+    meta,
   });
+  notices.push(...stored.notices);
   return {
     entry: { meta, extracted: result.markdown, content: result.markdown },
     status: "fetched",
@@ -347,11 +350,12 @@ async function applyReformat(
     signal,
   });
   const next: Meta = { ...meta, reformat: result.meta };
-  await writeEntryFiles(location, paths, {
+  const written = await writeEntryFiles(location, paths, {
     extracted: served.extracted,
     content: result.content,
-    meta: serializeMeta(next),
+    meta: next,
   });
+  notices.push(...written.notices);
   return { meta: next, extracted: served.extracted, content: result.content };
 }
 
@@ -407,6 +411,9 @@ export async function runWebFetch(
       if (entry === undefined || !(error instanceof WebFetchError) || error.kind !== "fetch") {
         throw error;
       }
+      // specs/web-fetch.md#stale-copy: a cut write, or one that renamed a file before it failed,
+      // leaves the entry it described unreadable, so it serves no stale copy.
+      if (error instanceof CacheWriteError && !error.intact) throw error;
       notices.push(
         `Refetch failed (${error.message}); serving the copy fetched at ${entry.meta.fetchedAt}.`,
       );

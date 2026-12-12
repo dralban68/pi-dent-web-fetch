@@ -1,11 +1,12 @@
 /** The cache (specs/web-fetch.md#cache-location, specs/web-fetch.md#entry-layout, specs/web-fetch.md#writing): location, entry layout, writing. */
 
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 
 import { WebFetchError, errorMessage } from "./errors.ts";
 import { relativeUnder, type CacheLocation } from "./location.ts";
+import { createTurns } from "./turns.ts";
 
 export const NOTICE_UNREADABLE = "The cache entry was unreadable and has been replaced.";
 
@@ -53,6 +54,10 @@ export interface Meta {
   /** The stored file's size in bytes, null when the entry stores no file. */
   readonly fileBytes?: number | null;
   readonly extractedSha256: string;
+  /** SHA-256 of `content.md`; absent only in an entry written by an older version (specs/web-fetch.md#entry-layout). */
+  readonly contentSha256?: string;
+  /** SHA-256 of the stored file, null when the entry stores none; absent only in an older entry (specs/web-fetch.md#entry-layout). */
+  readonly fileSha256?: string | null;
   readonly reformat: ReformatMeta | null;
 }
 
@@ -81,6 +86,21 @@ export function filePath(dir: string, name: string): string {
 
 export function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/** SHA-256 of a stored file's bytes, in the form `fileSha256` holds (specs/web-fetch.md#entry-layout). */
+export function sha256Bytes(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+const turns = createTurns();
+
+/**
+ * Runs `work` in a turn of the entry at `dir` (specs/web-fetch.md#writing): no two turns of one
+ * entry overlap within this instance, and a turn taken again inside one is part of it.
+ */
+export function withEntryTurn<T>(dir: string, work: () => Promise<T>): Promise<T> {
+  return turns.run(dir, work);
 }
 
 /** `<host>` of specs/web-fetch.md#entry-layout. */
@@ -134,6 +154,8 @@ const isNullableNumber = (value: unknown): value is number | null =>
   value === null || typeof value === "number";
 
 const STORED_NAME = /^file\.[a-z0-9]{1,8}$/;
+const HASH = /^[0-9a-f]{64}$/;
+const isHash = (value: unknown): value is string => isString(value) && HASH.test(value);
 
 function isReason(value: unknown): value is KeptReason {
   return KEPT_REASONS.some((reason) => reason === value);
@@ -181,7 +203,10 @@ export function isMeta(value: unknown): value is Meta {
         (value.fileName === null || STORED_NAME.test(value.fileName)))) &&
     (value.fileBytes === undefined || isNullableNumber(value.fileBytes)) &&
     ((value.fileName ?? null) === null) === ((value.fileBytes ?? null) === null) &&
-    isString(value.extractedSha256) &&
+    isHash(value.extractedSha256) &&
+    // An entry written by an older version may lack the hashes of content.md and the stored file.
+    (value.contentSha256 === undefined || isHash(value.contentSha256)) &&
+    (value.fileSha256 === undefined || value.fileSha256 === null || isHash(value.fileSha256)) &&
     (value.reformat === null || isReformat(value.reformat))
   );
 }
@@ -197,10 +222,14 @@ async function readOptional(path: string): Promise<string | undefined> {
 
 /**
  * The entry, `"absent"` when its directory holds none of its files, or `"unreadable"` when some
- * file is missing or `meta.json` is not valid (specs/web-fetch.md#entry-layout). A stored file (5.8) counts: an entry
- * whose `meta.json` names one requires it to exist.
+ * file is missing or `meta.json` is not valid (specs/web-fetch.md#entry-layout). Every file is
+ * checked against the hash `meta.json` states, so a file replaced without it is detected.
  */
 export async function readEntry(paths: EntryPaths): Promise<Entry | "absent" | "unreadable"> {
+  return withEntryTurn(paths.dir, () => readEntryFiles(paths));
+}
+
+async function readEntryFiles(paths: EntryPaths): Promise<Entry | "absent" | "unreadable"> {
   let metaText: string | undefined;
   let extractedText: string | undefined;
   let contentText: string | undefined;
@@ -225,40 +254,178 @@ export async function readEntry(paths: EntryPaths): Promise<Entry | "absent" | "
   if (!isMeta(parsed)) return "unreadable";
   const meta = normalizeMeta(parsed);
   const name: string | null = meta.fileName ?? null;
-  if (name !== null && !(await isFile(filePath(paths.dir, name)))) return "unreadable";
-  // specs/web-fetch.md#entry-layout: without extracted.md, content.md is the extraction.
-  if (extractedText === undefined && sha256(contentText) !== meta.extractedSha256) {
-    return "unreadable";
+  let stored: Buffer | undefined;
+  if (name !== null) {
+    try {
+      stored = await readOptionalBytes(filePath(paths.dir, name));
+    } catch {
+      return "unreadable";
+    }
+    // A stored file the entry names counts: it must exist (specs/web-fetch.md#stored-files).
+    if (stored === undefined) return "unreadable";
   }
+  if (!hashesMatch(meta, contentText, extractedText, stored)) return "unreadable";
   return { meta, extracted: extractedText ?? contentText, content: contentText };
 }
 
+/** Whether each file has the SHA-256 its `meta.json` states (specs/web-fetch.md#entry-layout). */
+function hashesMatch(
+  meta: Meta,
+  content: string,
+  extracted: string | undefined,
+  stored: Buffer | undefined,
+): boolean {
+  const contentSha256 = sha256(content);
+  if (meta.contentSha256 !== undefined && contentSha256 !== meta.contentSha256) return false;
+  if (extracted !== undefined) {
+    if (sha256(extracted) !== meta.extractedSha256) return false;
+    // specs/web-fetch.md#entry-layout: without extracted.md, content.md is the extraction.
+  } else if ((meta.contentSha256 ?? contentSha256) !== meta.extractedSha256) {
+    return false;
+  }
+  if (meta.fileName == null) return true;
+  if (stored === undefined || meta.fileSha256 === null) return false;
+  // An older entry's stored file may lack a hash: it is only required to exist.
+  return meta.fileSha256 === undefined || sha256Bytes(stored) === meta.fileSha256;
+}
+
+/** An entry to write (specs/web-fetch.md#writing): its text, its stored file and its fields. */
+export interface EntryWrite {
+  readonly extracted: string;
+  readonly content: string;
+  /** The entry's fields; `extractedSha256`, `contentSha256` and `fileSha256` are set by the write. */
+  readonly meta: Meta;
+  /** The stored file and its `file.<ext>` path in the entry directory (specs/web-fetch.md#stored-files). */
+  readonly file?: readonly [path: string, content: Buffer];
+}
+
+export interface WriteOutcome {
+  /** The `meta.json` written, holding the hashes of the files renamed before it. */
+  readonly meta: Meta;
+  /** What the call reports, e.g. a stored file that could not be removed (specs/web-fetch.md#writing). */
+  readonly notices: readonly string[];
+}
+
 /**
- * Writes an entry's files (specs/web-fetch.md#writing): the stored file, `extracted.md` only
- * when the extraction differs from `content.md`, `content.md` and `meta.json`, then removes an
- * `extracted.md` that would equal `content.md`.
+ * A failed or cut entry write (specs/web-fetch.md#writing). `intact` states whether the entry the
+ * `meta.json` describes is still the one on disk: when it is not, no stale copy may stand in
+ * (specs/web-fetch.md#stale-copy).
+ */
+export class CacheWriteError extends WebFetchError {
+  /** Whether the write renamed a file before it failed. */
+  readonly renamed: boolean;
+  /** Whether the write's signal fired and stopped it between renames. */
+  readonly cut: boolean;
+
+  constructor(dir: string, reason: string, outcome: { renamed: boolean; cut: boolean }) {
+    super("fetch", `WebFetch: cannot write the cache entry ${dir}: ${reason}`);
+    this.renamed = outcome.renamed;
+    this.cut = outcome.cut;
+  }
+
+  /** False when the entry on disk no longer matches the `meta.json` beside it. */
+  get intact(): boolean {
+    return !this.cut && !this.renamed;
+  }
+}
+
+/**
+ * Writes an entry's files (specs/web-fetch.md#writing): the stored file, `extracted.md` only when
+ * the extraction differs from `content.md`, `content.md` and last `meta.json` with their hashes;
+ * then removes an `extracted.md` that would equal `content.md` and every stored file `meta.json`
+ * does not name. Stops between renames when `signal` fires.
  */
 export async function writeEntryFiles(
   location: CacheLocation,
   paths: EntryPaths,
-  entry: { extracted: string; content: string; meta: string; file?: readonly [string, Buffer] },
-): Promise<void> {
-  const separate = entry.extracted !== entry.content;
-  await writeEntry(location, paths, [
-    ...(entry.file === undefined ? [] : [entry.file]),
-    ...(separate ? [[paths.extracted, entry.extracted] as const] : []),
-    [paths.content, entry.content],
-    [paths.meta, entry.meta],
-  ]);
-  if (separate) return;
-  try {
-    await rm(paths.extracted, { force: true });
-  } catch (error) {
-    throw new WebFetchError(
-      "fetch",
-      `WebFetch: cannot write the cache entry ${paths.dir}: ${errorMessage(error)}`,
-    );
+  entry: EntryWrite,
+  signal?: AbortSignal,
+): Promise<WriteOutcome> {
+  const notices: string[] = [];
+  // One turn covers the renames and what the write removes after them, so no other turn of the entry
+  // can rename a stored file into the path this write is about to clear (specs/web-fetch.md#writing).
+  const meta = await withEntryTurn(paths.dir, async () => {
+    const next = await hashEntry(paths, entry);
+    const separate = entry.extracted !== entry.content;
+    const files: (readonly [path: string, content: string | Buffer])[] = [
+      ...(entry.file === undefined ? [] : [entry.file]),
+      ...(separate ? [[paths.extracted, entry.extracted] as const] : []),
+      [paths.content, entry.content],
+      [paths.meta, serializeMeta(next)],
+    ];
+    const keep = new Set<string>(next.fileName == null ? [] : [next.fileName]);
+    if (entry.file !== undefined) keep.add(basename(entry.file[0]));
+    await writeEntry(location, paths, files, signal);
+    if (!separate) await removeDuplicate(paths.dir, paths.extracted);
+    await removeStrayFiles(paths.dir, keep, notices);
+    return next;
+  });
+  return { meta, notices };
+}
+
+/**
+ * The entry's fields with the SHA-256 of each file the write leaves in place: the content written,
+ * the stored file written or the one an earlier write left, and the extraction
+ * (specs/web-fetch.md#entry-layout).
+ */
+async function hashEntry(paths: EntryPaths, entry: EntryWrite): Promise<Meta> {
+  const name = entry.meta.fileName ?? null;
+  let fileSha256: string | null = null;
+  if (entry.file !== undefined) {
+    fileSha256 = sha256Bytes(entry.file[1]);
+  } else if (name !== null) {
+    const stored = await readOptionalBytes(filePath(paths.dir, name));
+    fileSha256 = stored === undefined ? null : sha256Bytes(stored);
   }
+  return {
+    ...entry.meta,
+    extractedSha256: sha256(entry.extracted),
+    contentSha256: sha256(entry.content),
+    fileSha256,
+  };
+}
+
+/** Removes an `extracted.md` that would equal `content.md` (specs/web-fetch.md#writing). */
+async function removeDuplicate(dir: string, extracted: string): Promise<void> {
+  try {
+    await rm(extracted, { force: true });
+  } catch (error) {
+    // meta.json already describes the files beside it, so the entry stays valid here.
+    throw new CacheWriteError(dir, errorMessage(error), { renamed: false, cut: false });
+  }
+}
+
+/**
+ * Removes every stored file of the entry that this `meta.json` does not name, reporting each
+ * removal that fails (specs/web-fetch.md#writing).
+ */
+async function removeStrayFiles(
+  dir: string,
+  keep: ReadonlySet<string>,
+  notices: string[],
+): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") return;
+    notices.push(removeNotice(dir, error));
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith("file.") || keep.has(name)) continue;
+    const path = join(dir, name);
+    if (!(await isFile(path))) continue;
+    try {
+      await rm(path, { force: true });
+    } catch (error) {
+      notices.push(removeNotice(path, error));
+    }
+  }
+}
+
+function removeNotice(path: string, error: unknown): string {
+  return `Cannot remove ${path}: ${errorMessage(error)}.`;
 }
 
 async function isFile(path: string): Promise<boolean> {
@@ -290,35 +457,50 @@ export async function ensureCacheDirectory(location: CacheLocation): Promise<voi
 
 /**
  * Writes the given files of an entry in order, each through a temporary file and a rename,
- * skipping a file whose content is unchanged (specs/web-fetch.md#writing). A `Buffer` is written as bytes, a
- * string as UTF-8 text.
+ * skipping a file whose content is unchanged, in one turn of the entry (specs/web-fetch.md#writing).
+ * A `Buffer` is written as bytes, a string as UTF-8 text. `meta.json` is the caller's last file.
  */
 export async function writeEntry(
   location: CacheLocation,
   paths: EntryPaths,
   files: readonly (readonly [path: string, content: string | Buffer])[],
+  signal?: AbortSignal,
+): Promise<void> {
+  await ensureCacheDirectory(location);
+  await mkdir(paths.dir, { recursive: true });
+  await withEntryTurn(paths.dir, () => renameFiles(paths.dir, files, signal));
+}
+
+/** Renames each file that changed onto its final name, or stops before the next rename when cut. */
+async function renameFiles(
+  dir: string,
+  files: readonly (readonly [path: string, content: string | Buffer])[],
+  signal: AbortSignal | undefined,
 ): Promise<void> {
   const temporary: string[] = [];
+  let renamed = false;
+  const cut = (): CacheWriteError =>
+    new CacheWriteError(dir, "the write was cut", { renamed, cut: true });
+  const aborting = (): boolean => signal?.aborted === true;
   try {
-    await ensureCacheDirectory(location);
-    await mkdir(paths.dir, { recursive: true });
     for (const [path, content] of files) {
       const unchanged =
         typeof content === "string"
           ? (await readOptional(path)) === content
           : (await readOptionalBytes(path))?.equals(content) === true;
       if (unchanged) continue;
-      const temp = join(paths.dir, `.${randomBytes(6).toString("hex")}.tmp`);
+      if (aborting()) throw cut();
+      const temp = join(dir, `.${randomBytes(6).toString("hex")}.tmp`);
       temporary.push(temp);
       await writeFile(temp, content);
+      if (aborting()) throw cut();
       await rename(temp, path);
+      renamed = true;
     }
   } catch (error) {
     await Promise.all(temporary.map((temp) => rm(temp, { force: true })));
-    throw new WebFetchError(
-      "fetch",
-      `WebFetch: cannot write the cache entry ${paths.dir}: ${errorMessage(error)}`,
-    );
+    if (error instanceof CacheWriteError) throw error;
+    throw new CacheWriteError(dir, errorMessage(error), { renamed, cut: false });
   }
 }
 
