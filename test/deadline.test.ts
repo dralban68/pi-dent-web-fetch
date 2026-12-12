@@ -7,19 +7,18 @@ import { gzipSync } from "node:zlib";
 
 import type { Stage } from "../lib/errors.ts";
 import { WebFetchSchema, type WebFetchProgress } from "../lib/tool.ts";
-import {
-  call,
-  resultText,
-  startServer,
-  tempDir,
-  text,
-  type CallOptions,
-  type TestServer,
-} from "./helpers.ts";
+import { call, resultText, startServer, tempDir, text, type TestServer } from "./helpers.ts";
 
 const PAGE = "# Page\n\nSome text.\n";
 /** A deadline the idle bound never reaches first, so each stage ends at the deadline. */
 const AT_DEADLINE = { deadline: 600, idle: 10_000 } as const;
+/**
+ * A write stall runs after a real fetch and extraction, which the extraction worker must finish
+ * before `reserve`: `reserve` is the time kept for the fallback and the write, and a seam `reserve`
+ * applies as given (specs/web-fetch.md#test-seam), so 500 ms of it leave the worker most of a
+ * 1500 ms deadline. A tenth of the deadline (60 ms here) is not enough under load.
+ */
+const AT_WRITE = { deadline: 1500, reserve: 500, idle: 10_000 } as const;
 /** An idle bound well before the deadline. */
 const AT_IDLE = { deadline: 5_000, idle: 300 } as const;
 
@@ -73,10 +72,10 @@ function silent(server: TestServer, path: string): void {
 for (const stage of ["cache", "write"] as const) {
   test(`timeout-and-cap: a stalled ${stage} stage settles by the deadline with its timeout error`, async (t) => {
     const { cwd, url, resolve } = await setup(t);
-    const options: CallOptions = { resolve, limits: AT_DEADLINE, stall: stage };
-    const outcome = await settle(call(cwd, { url }, options));
+    const limits = stage === "write" ? AT_WRITE : AT_DEADLINE;
+    const outcome = await settle(call(cwd, { url }, { resolve, limits, stall: stage }));
     failedWith(outcome, timedOut(stage));
-    assert.ok(outcome.ms <= AT_DEADLINE.deadline + 1000, `settled after ${outcome.ms} ms`);
+    assert.ok(outcome.ms <= limits.deadline + 1000, `settled after ${outcome.ms} ms`);
   });
 }
 
@@ -85,10 +84,10 @@ test("stale-copy: a refetch whose write passes the deadline fails and serves no 
   const { cwd, url, resolve } = await setup(t);
   await call(cwd, { url }, { resolve });
   const outcome = await settle(
-    call(cwd, { url, refresh: true }, { resolve, limits: AT_DEADLINE, stall: "write" }),
+    call(cwd, { url, refresh: true }, { resolve, limits: AT_WRITE, stall: "write" }),
   );
   failedWith(outcome, timedOut("write"));
-  assert.ok(outcome.ms <= AT_DEADLINE.deadline + 1000, `settled after ${outcome.ms} ms`);
+  assert.ok(outcome.ms <= AT_WRITE.deadline + 1000, `settled after ${outcome.ms} ms`);
 });
 
 // specs/web-fetch.md#extraction-worker, specs/web-fetch.md#timeout-and-cap: the `extract` stage of the

@@ -37,11 +37,12 @@ function hugePage(): string {
 
 /**
  * The extraction outlasts this bound (13.5 s), and the fallback fits in `reserve` before the deadline.
- * `reserve` is at most a tenth of the deadline (specs/web-fetch.md#timeout-and-cap), so 1500 ms of
- * reserve needs a 15 s deadline.
+ * The seam's `reserve` applies as given, without the tenth of the timeout
+ * (specs/web-fetch.md#test-seam, specs/web-fetch.md#timeout-and-cap), so a 2000 ms deadline can keep
+ * 1500 ms for the fallback and the write.
  */
 const AT_EXTRACT = { deadline: 2000, reserve: 1500, idle: 10_000 } as const;
-/** The limits of the tests whose extraction is stalled rather than deep: the same bound. */
+/** The limits of the tests whose extraction is stalled rather than deep: the same worker bound. */
 const AT_STALL = { deadline: 2000, reserve: 1500, idle: 10_000 } as const;
 /** A `reserve` far smaller than the fallback's work: it cannot be done at the deadline. */
 const AT_FALLBACK = { deadline: 500, reserve: 10, idle: 10_000 } as const;
