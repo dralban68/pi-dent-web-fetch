@@ -47,6 +47,28 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+  - id: bound
+    label: bound
+    meaning: "The time by which a stage's work must stop."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
+  - id: budget
+    label: budget
+    meaning: "The time a reformat task may run: the timeout of the call that started it, 900 s by default."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: shared
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
+      - date: 2026-12-12
+        op: update
   - id: cache-directory
     label: cache directory
     meaning: "The one folder a call reads and writes cache entries in, chosen from the cache parameter, PI_DENT_WEB_CACHE_DIR, web.cache or the project default."
@@ -63,7 +85,7 @@ terms:
         op: update
   - id: cache-entry
     label: cache entry
-    meaning: "The folder holding one canonical URL's cached files: content.md, extracted.md, meta.json and any stored file."
+    meaning: "The folder holding one canonical URL's cached files: content.md, extracted.md, meta.json with the hashes of the others, any stored file, and the reformat task's chunk files."
     owner: specs/web-fetch.md
     group: WebFetch
     key: shared
@@ -71,6 +93,9 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+      - date: 2026-12-12
+        op: update
+        meaning: "The folder holding one canonical URL's cached files: content.md, extracted.md, meta.json and any stored file."
   - id: canonical-url
     label: canonical URL
     meaning: "The requested URL with its fragment and tracking parameters removed and the rest sorted, which names the cache entry and is the URL actually requested."
@@ -105,6 +130,18 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+  - id: chunk-file
+    label: chunk file
+    meaning: "reformat/<n>.json in a cache entry: the durable result of one settled chunk of a reformat task."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: shared
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
+      - date: 2026-12-12
+        op: update
   - id: code-check
     label: code check
     meaning: The part of the exact-content check that matches each input fence to an output fence and lets a new fence only wrap existing whole lines.
@@ -117,13 +154,26 @@ terms:
         op: add
   - id: content-md
     label: content.md
-    meaning: "The served file of a cache entry: the reformat's output when the entry is reformatted, else a copy of extracted.md."
+    meaning: "The served file of a cache entry: the output of the last reformat task that ended done on this extraction, else a copy of extracted.md."
     owner: specs/web-fetch.md
     group: WebFetch
     key: confusable
     status: active
     history:
       - date: 2026-11-26
+        op: add
+      - date: 2026-12-12
+        op: update
+        meaning: "The served file of a cache entry: the reformat's output when the entry is reformatted, else a copy of extracted.md."
+  - id: cut-write
+    label: cut write
+    meaning: A write of a cache entry stopped by its signal before meta.json was renamed.
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-12
         op: add
   - id: data-text
     label: data text
@@ -137,6 +187,18 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+  - id: deadline
+    label: deadline
+    meaning: "The moment, the call's timeout after execute was called, by which a WebFetch call must settle."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: shared
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
+      - date: 2026-12-12
+        op: update
   - id: diagnostic
     label: diagnostic
     meaning: "One message reported to the user about a configuration, discovery, or catalog problem, or about a failure at run time that has no tool result to carry it"
@@ -179,6 +241,26 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+  - id: entry-key
+    label: entry key
+    meaning: "The absolute path of an entry directory, used as the reformat task's job key."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
+  - id: entry-turn
+    label: turn
+    meaning: "The exclusive slot, shared by every extension instance of the process, covering one read of an entry, one write, or the read of reformat through the task's start."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
   - id: exact-content-check
     label: exact-content check
     meaning: "The comparison of a chunk's reduction before and after the reformat model, which accepts the output only when its text, code and URLs are unchanged."
@@ -200,6 +282,16 @@ terms:
       - content-md
     history:
       - date: 2026-11-26
+        op: add
+  - id: extraction-worker
+    label: extraction worker
+    meaning: "The worker thread that runs HTML, Markdown and plain-text extraction, or the fallback, and is stopped at its bound or on abort."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-12
         op: add
   - id: fallback
     label: fallback
@@ -249,6 +341,16 @@ terms:
         op: add
       - date: 2026-11-26
         op: update
+  - id: heartbeat
+    label: heartbeat
+    meaning: "The reformat task's meta.json write, at least every 30 s, that renews updatedAt."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
   - id: hidden-content-token
     label: hidden-content token
     meaning: "A class token or id, such as sr-only or visually-hidden, that the sanitizer treats as hiding its element."
@@ -288,6 +390,16 @@ terms:
     status: active
     history:
       - date: 2026-11-26
+        op: add
+  - id: interrupted
+    label: interrupted
+    meaning: The state of a reformat task that ended with chunks pending and can be resumed by a later reformat call.
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-12
         op: add
   - id: kept-chunk
     label: kept chunk
@@ -401,6 +513,16 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+  - id: orphaned-task
+    label: orphaned task
+    meaning: "A running reformat whose updatedAt is older than orphan and for which no live job or task of this process runs; it counts as interrupted."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
   - id: owning-layer
     label: owning layer
     meaning: The layer a configuration key is attributed to
@@ -469,7 +591,7 @@ terms:
         op: add
   - id: reformat
     label: reformat
-    meaning: "The optional pass in which a second model fixes the Markdown structure of extracted.md, accepted chunk by chunk only where the exact-content check passes."
+    meaning: "The optional operation, action reformat, in which a reformat task has a second model fix the Markdown structure of extracted.md, accepted chunk by chunk only where the exact-content check passes."
     owner: specs/web-fetch.md
     group: WebFetch
     key: shared
@@ -477,6 +599,9 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+      - date: 2026-12-12
+        op: update
+        meaning: "The optional pass in which a second model fixes the Markdown structure of extracted.md, accepted chunk by chunk only where the exact-content check passes."
   - id: reformat-model-string
     label: reformat model string
     meaning: "The value of web.reformatModel: the model string that names the model a reformat uses."
@@ -503,6 +628,18 @@ terms:
       - date: 2026-11-26
         op: deprecate
         reason: out-of-scope
+  - id: reformat-task
+    label: reformat task
+    meaning: "The background work, a task of pi-dent's extension task API or standalone, that reformats one entry's extraction with one model and outlives the call that started it."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
+      - date: 2026-12-12
+        op: update
   - id: revalidation
     label: revalidation
     meaning: "A request for an entry that is no longer fresh, carrying its ETag and Last-Modified validators; a 304 answer keeps the entry with only fetchedAt changed."
@@ -563,6 +700,18 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+  - id: stage
+    label: stage
+    meaning: "One named step of a WebFetch call (cache, resolve, request, body, extract, write, reformat), each with its own bound."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: shared
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
+      - date: 2026-12-12
+        op: update
   - id: stale-copy
     label: stale copy
     meaning: "An existing cache entry served unchanged, with status stale and a notice, when a refetch fails."
@@ -572,6 +721,16 @@ terms:
     status: active
     history:
       - date: 2026-11-26
+        op: add
+  - id: standalone
+    label: standalone
+    meaning: "How a reformat task runs when pi-dent does not answer the probe: in this process, with no task row, its state visible only in meta.json and later calls."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: shared
+    status: active
+    history:
+      - date: 2026-12-12
         op: add
   - id: stored-file
     label: stored file
@@ -583,6 +742,20 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+  - id: stray-file
+    label: stray file
+    meaning: "A file.<ext> in an entry directory that its meta.json does not name."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: deprecated
+    reason: out-of-scope
+    history:
+      - date: 2026-12-12
+        op: add
+      - date: 2026-12-12
+        op: deprecate
+        reason: out-of-scope
   - id: test-seam
     label: test seam
     meaning: "The factory options (resolver, allowed addresses, environment, home and temporary folders) through which tests build the tool without the real network or folders."
@@ -653,6 +826,18 @@ terms:
         op: add
       - date: 2026-11-26
         op: update
+  - id: timings
+    label: timings
+    meaning: "The per-stage durations a WebFetch result reports in its Timings: line and details.timings."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: shared
+    status: active
+    history:
+      - date: 2026-12-12
+        op: add
+      - date: 2026-12-12
+        op: update
   - id: tool-error
     label: tool error
     meaning: A tool result with isError true
@@ -698,6 +883,16 @@ terms:
     status: active
     history:
       - date: 2026-11-26
+        op: add
+  - id: watchdog
+    label: watchdog
+    meaning: "The guard that settles a WebFetch call within 1000 ms after the running stage's bound or the deadline, whichever comes first, even when the stage ignores its signal."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-12
         op: add
   - id: webfetch
     label: WebFetch
