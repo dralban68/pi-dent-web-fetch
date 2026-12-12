@@ -165,8 +165,11 @@ export function createReformatInstance(): ReformatInstance {
   };
 }
 
-/** The abort reason of a task a later call stops for a newer extraction (specs/web-fetch.md#reuse). */
+/** The abort reason of the record's signal: a later call stopped the task for a newer extraction (specs/web-fetch.md#reuse). */
 const PREVIOUS_EXTRACTION = "the extraction was replaced by a newer fetch";
+
+/** The wait between `find` requests while a stopped job leaves pi-dent's job table (specs/web-fetch.md#reuse). */
+const JOB_GONE_MS = 20;
 
 /**
  * The process's record of one reformat task (specs/web-fetch.md#reuse): the model string and budget a
@@ -243,6 +246,18 @@ function recordedTask(key: string, bus: EventBus | undefined): TaskRecord | unde
   record.end();
   runningTasks.delete(key);
   return undefined;
+}
+
+/**
+ * Waits until no live job of `key` is left in pi-dent's job table, so a `register` starts a new job
+ * instead of joining the doomed one (specs/web-fetch.md#reuse, case 3); at most until `signal` fires.
+ * A job pi-dent has not called `run` for yet cannot be waited on through its task, so the job table
+ * is asked: `find` reports stopping and queued jobs as live, and leaves them out once they left.
+ */
+async function untilJobGone(bus: EventBus, key: string, signal: AbortSignal): Promise<void> {
+  while (!signal.aborted && findLive(bus, key)) {
+    await new Promise((next) => setTimeout(next, JOB_GONE_MS));
+  }
 }
 
 /** Whether a `running` state is orphaned (specs/web-fetch.md#reuse), `live` telling whether a job or task of the entry lives. */
@@ -385,7 +400,8 @@ async function stopPrevious(
   modelString: string,
   bus: EventBus | undefined,
 ): Promise<boolean> {
-  const record = recordedTask(entryKey(input.paths), bus);
+  const key = entryKey(input.paths);
+  const record = recordedTask(key, bus);
   if (record === undefined) return false;
   const read = await readEntry(input.paths);
   const entry = typeof read === "string" ? input.entry : read;
@@ -396,8 +412,10 @@ async function stopPrevious(
     return false;
   }
   const stopped = record.stop();
-  // A job pi-dent has not started its `run` for may never start: nothing waits for it.
   if (record.started) await stopped;
+  // A job pi-dent never called `run` for is queued: it cannot be waited on through the task, so the
+  // job table is asked until the key is free.
+  if (bus !== undefined) await untilJobGone(bus, key, input.signal);
   return true;
 }
 
@@ -434,10 +452,11 @@ async function decide(
   if (input.signal.aborted) return { entry, notices: [], task: null };
   // specs/web-fetch.md#reuse case 3: a task of this process whose extraction this entry no longer has
   // (a refetch replaced it) is stopped first, and never joined. The stop landed before this turn; a
-  // record that changed since is stopped here without waiting, and not joined either.
+  // record that changed since is stopped here too, and not joined either.
   const previous =
     local !== undefined && local.sourceSha256 !== entry.meta.extractedSha256 ? local : undefined;
   if (previous !== undefined) void previous.stop();
+  const stoppedPrevious = stopped || previous !== undefined;
   const record = new TaskRecord(modelString, input.budgetMs, entry.meta.extractedSha256);
   const spec: TaskSpec = {
     record,
@@ -453,9 +472,12 @@ async function decide(
   };
   const taskModel = previous === undefined ? (local?.model ?? modelString) : modelString;
   const notices: string[] = [];
-  if (stopped || previous !== undefined) {
-    notices.push("Reformat task for the previous extraction stopped; a new task started.");
-  }
+  // The notice of case 3 belongs to a call that starts a task, not to one that joins one.
+  const startedNotice = (): void => {
+    if (stoppedPrevious) {
+      notices.push("Reformat task for the previous extraction stopped; a new task started.");
+    }
+  };
   let task: TaskDetails;
   if (bus !== undefined) {
     const registered = register(bus, {
@@ -474,10 +496,14 @@ async function decide(
     if (registered.warning !== undefined) {
       notices.push(`Reformat task registered with a warning: ${registered.warning}`);
     }
-    if (!registered.joined) runningTasks.set(key, record);
+    if (!registered.joined) {
+      runningTasks.set(key, record);
+      startedNotice();
+    }
     task = { taskId: registered.taskId, joined: registered.joined, model: taskModel };
-  } else if (local === undefined || previous !== undefined || stopped) {
+  } else if (local === undefined || previous !== undefined) {
     runningTasks.set(key, record);
+    startedNotice();
     const notify = (line: string): void => input.notify?.(`pi-dent-web-fetch: ${line}`);
     input.instance.standalone((signal) =>
       detached(async () => {
@@ -603,12 +629,16 @@ class ReformatTask {
       this.finished = settle;
     });
     const cancelBudget = stepTimer(this.spec.budgetMs, () => this.end({ kind: "budget" }));
-    // The task ends on the controller's signal (a kill or the session end) and on the process
-    // record's, a later call stopping it for a newer extraction (specs/web-fetch.md#reuse).
+    // The task ends on the controller's signal (a kill or the session end), settling `cancelled` with
+    // the abort reason, and on the process record's, a later call stopping it for a newer extraction:
+    // that settles as a replaced entry does (specs/web-fetch.md#reuse, specs/web-fetch.md#reformat-task).
     const signals = [this.runtime.signal, this.spec.record.signal];
     const onAbort = (): void => {
-      const source = this.runtime.signal.aborted ? this.runtime.signal : this.spec.record.signal;
-      this.end({ kind: "abort", message: abortMessage(source) });
+      if (this.runtime.signal.aborted) {
+        this.end({ kind: "abort", message: abortMessage(this.runtime.signal) });
+      } else {
+        this.end({ kind: "replaced" });
+      }
     };
     for (const signal of signals) {
       if (signal.aborted) onAbort();

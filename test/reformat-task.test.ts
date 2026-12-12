@@ -33,6 +33,9 @@ const MODELS: StubModel[] = [
 const block = (index: number): string => `p${index} ${"x".repeat(50)}`;
 const body = (count: number): string =>
   `${Array.from({ length: count }, (_, index) => block(index)).join("\n\n")}\n`;
+/** Blocks of a page refetched over the entry's: their text differs, so the extraction does too. */
+const reformatted = (count: number): string =>
+  `${Array.from({ length: count }, (_, index) => `q${index} ${"x".repeat(50)}`).join("\n\n")}\n`;
 /** Emphasis passes the exact-content check and makes the output differ from the extraction. */
 const emphasis = (prompt: string): StubReply => ({ text: `_${prompt}_` });
 const chunkOf = (prompt: string): number => Number(/^p(\d+) /.exec(prompt)?.[1] ?? -1);
@@ -89,7 +92,7 @@ interface HeldJob extends FakeJob {
 }
 
 /**
- * A job of the entry's key that only settles when the test lets it: it starts at once, so a
+ * A job of this entry's key that only settles when the test lets it: it starts at once, so a
  * `register` of the key while it is stopping is queued behind it.
  */
 function heldJob(fake: ReturnType<typeof taskBus>, key: string): HeldJob {
@@ -525,9 +528,10 @@ test("refetch: through pi-dent, the previous job is stopped and a new one starte
   );
   const [stopped, next] = fake.jobs;
   assert.ok(stopped !== undefined && next !== undefined);
+  // specs/web-fetch.md#reformat-progress: a task the call stopped settles as for a replaced entry.
   assert.deepEqual(await stopped.settled, {
     status: "cancelled",
-    result: `Reformat of ${s.url} cancelled (the extraction was replaced by a newer fetch): 0 of 2 chunks settled, 2 pending. Call WebFetch with action "reformat" again to continue.`,
+    result: `Reformat of ${s.url} stopped: the entry was replaced by a newer fetch.`,
   });
   // The new job starts at once: the stopping one had left the job table before it registered.
   assert.equal(next.queuedAfter, undefined);
@@ -535,6 +539,80 @@ test("refetch: through pi-dent, the previous job is stopped and a new one starte
   const meta = await s.meta();
   assert.equal(meta.reformat.state, "done");
   assert.equal(meta.reformat.sourceSha256, meta.extractedSha256);
+});
+
+// specs/web-fetch.md#reuse: a task pi-dent has queued has no `run` yet, so the call waits for its job
+// to leave the job table, and it is never joined.
+test("refetch: a queued job for the previous extraction is stopped and never joined", async (t) => {
+  const s = await setup(t, 2);
+  const fake = taskBus(s.stub.registry);
+  const first = heldJob(fake, s.dir);
+  await turn();
+  fake.kill(first);
+  // While t1 is stopping, a call registers a job of the key: pi-dent queues it behind t1.
+  const queued = await s.go({}, { events: fake.bus });
+  assert.deepEqual(queued.details.task, { taskId: "t2", joined: false });
+  const doomed = fake.jobs[1];
+  assert.ok(doomed !== undefined);
+  assert.equal(doomed.queuedAfter, first);
+  assert.equal(doomed.started, false, "t2 waits for t1 to leave the job table");
+  // The page changes; a call for the new extraction must neither join t2 nor claim its task.
+  s.server.route("/doc", text(reformatted(3)));
+  const next = s.go({ refresh: true }, { events: fake.bus });
+  // The call has stopped the queued job and now asks `find` until its job left: t1 may leave, so t2
+  // starts, sees the stop and settles as a replaced entry.
+  await until(async () => fake.actions().filter((action) => action === "find").length >= 2);
+  first.release({ status: "cancelled", result: "stopped" });
+  const second = await next;
+  assert.deepEqual(second.details.task, { taskId: "t3", joined: false });
+  assert.ok(
+    second.details.notices.includes(
+      "Reformat task for the previous extraction stopped; a new task started.",
+    ),
+    second.details.notices.join(" / "),
+  );
+  assert.equal(doomed.started, true);
+  assert.deepEqual(await doomed.settled, {
+    status: "cancelled",
+    result: `Reformat of ${s.url} stopped: the entry was replaced by a newer fetch.`,
+  });
+  const fresh = fake.jobs[2];
+  assert.ok(fresh !== undefined);
+  assert.equal(fresh.queuedAfter, undefined);
+  assert.equal((await fresh.settled).status, "completed");
+  const meta = await s.meta();
+  assert.equal(meta.reformat.state, "done");
+  assert.equal(meta.reformat.sourceSha256, meta.extractedSha256);
+});
+
+// specs/web-fetch.md#reuse: two calls that stopped the same task start one task for the new extraction;
+// the second joins the first instead of starting a task of its own.
+test("refetch: two callers that stopped the old task start one new task, the other joining it", async (t) => {
+  let hang = true;
+  const s = await setup(t, 3, (prompt) => (hang ? { hang: true } : emphasis(prompt)));
+  await s.go();
+  await until(async () => (await s.meta()).reformat?.state === "running");
+  s.server.route("/doc", text(body(2)));
+  await s.go({ action: "fetch", refresh: true });
+  hang = false;
+  const [a, b] = await Promise.all([s.go(), s.go()]);
+  await s.instance.idle();
+  assert.deepEqual([a.details.task, b.details.task].map((task) => task?.joined).toSorted(), [
+    false,
+    true,
+  ]);
+  const stoppedNotices = [a, b].filter((result) =>
+    result.details.notices.includes(
+      "Reformat task for the previous extraction stopped; a new task started.",
+    ),
+  );
+  assert.equal(stoppedNotices.length, 1, "only the call that started the task reports it");
+  // Three chunks of the first extraction, then two of the new one, each sent once.
+  assert.equal(s.stub.prompts.length, 5);
+  const meta = await s.meta();
+  assert.equal(meta.reformat.state, "done");
+  assert.equal(meta.reformat.chunks, 2);
+  assert.equal(meta.reformat.reformatted, 2);
 });
 
 // specs/web-fetch.md#reuse: registration through pi-dent.
