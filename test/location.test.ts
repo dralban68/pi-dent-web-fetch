@@ -253,7 +253,9 @@ test("4.1 a refused variable warns through notify once per extension instance, o
   const root = parse(d.cwd).root;
   const message = `PI_DENT_WEB_CACHE_DIR "/" resolves to the filesystem root (${root}); it is ignored`;
   assert.deepEqual(notified, [`warning: pi-dent-web-fetch: ${message}`]);
-  assert.deepEqual(result.details.notices, [`${message}.`]);
+  const details = result.details;
+  assert.ok("notices" in details);
+  assert.deepEqual(details.notices, [`${message}.`]);
 });
 
 test("4.1 a folder path that exists gets no .gitignore; a created one does, and an existing one is kept", async (t) => {

@@ -55,6 +55,10 @@ export interface FetchRequest {
   readonly allowedAddresses: ReadonlySet<string>;
   readonly limits?: FetchLimits | undefined;
   readonly maxBytes?: number;
+  /** Called as each stage starts; the function it returns, as the stage ends (the tool's progress and timings). */
+  readonly onStage?: ((stage: TimeoutStage) => () => void) | undefined;
+  /** `stall` of specs/web-fetch.md#test-seam: this stage's work never ends and ignores its signal. */
+  readonly stall?: TimeoutStage | undefined;
 }
 
 export interface FetchResponse {
@@ -75,6 +79,8 @@ interface CallClock {
   readonly url: string;
   readonly caller: AbortSignal | undefined;
   readonly fetch: AbortSignal;
+  readonly onStage: ((stage: TimeoutStage) => () => void) | undefined;
+  readonly stall: TimeoutStage | undefined;
 }
 
 function header(headers: IncomingHttpHeaders, name: string): string | null {
@@ -98,6 +104,7 @@ function runStage<T>(
     const ctl = new AbortController();
     let idle: ReturnType<typeof setTimeout> | undefined;
     let finished = false;
+    const ended = clock.onStage?.(stage);
     const touch = (): void => {
       if (finished) return;
       clearTimeout(idle);
@@ -105,6 +112,7 @@ function runStage<T>(
     };
     const outer = (): void => ctl.abort();
     const finish = (): void => {
+      if (!finished) ended?.();
       finished = true;
       clearTimeout(idle);
       clock.fetch.removeEventListener("abort", outer);
@@ -130,7 +138,9 @@ function runStage<T>(
       ctl.abort();
       return;
     }
-    work(ctl.signal, touch).then(
+    const pending: Promise<T> =
+      clock.stall === stage ? new Promise<T>(() => {}) : work(ctl.signal, touch);
+    pending.then(
       (value) => {
         finish();
         done(value);
@@ -285,6 +295,8 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResponse> {
     url: request.url,
     caller: request.signal,
     fetch: budget.signal,
+    onStage: request.onStage,
+    stall: request.stall,
   };
   const headers: Record<string, string> = {
     "user-agent": request.userAgent,

@@ -6,6 +6,16 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { resolve } from "node:path";
 
+const callScope = new AsyncLocalStorage<AbortSignal>();
+
+/**
+ * Runs `work` so that every turn it takes ends, at the latest, when `settled` fires: when the call
+ * holding it settles, whatever its work does then (specs/web-fetch.md#writing).
+ */
+export function boundTurns<T>(settled: AbortSignal, work: () => T): T {
+  return callScope.run(settled, work);
+}
+
 export interface Turns {
   /** Runs `work` inside a turn of `key`, after every turn of it taken before. */
   run<T>(key: string, work: () => Promise<T>): Promise<T>;
@@ -24,6 +34,7 @@ export function createTurns(): Turns {
     run<T>(rawKey: string, work: () => Promise<T>): Promise<T> {
       const key = resolve(rawKey);
       const held = holding.getStore();
+      const settled = callScope.getStore();
       if (held?.has(key) === true) return work();
       const previous = tails.get(key) ?? Promise.resolve();
       let release: () => void = () => {};
@@ -32,12 +43,16 @@ export function createTurns(): Turns {
       });
       const tail = previous.then(() => turn);
       tails.set(key, tail);
+      const onSettled = (): void => release();
       return previous.then(async () => {
         const keys = new Set<string>(held === undefined ? [] : held);
         keys.add(key);
+        if (settled?.aborted === true) release();
+        else settled?.addEventListener("abort", onSettled, { once: true });
         try {
           return await holding.run(keys, work);
         } finally {
+          settled?.removeEventListener("abort", onSettled);
           release();
           if (tails.get(key) === tail) tails.delete(key);
         }

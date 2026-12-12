@@ -355,7 +355,10 @@ test("9.1 the result lists the paths, status, title, URL, date, length, and a pr
   const result = await call(cwd, { url: `${server.origin}/long` });
   const lines = resultText(result).split("\n");
   const { details } = result;
-  assert.deepEqual(lines.slice(0, 9), [
+  const timings = Object.entries(details.timings)
+    .map(([name, ms]) => `${name} ${ms} ms`)
+    .join(", ");
+  assert.deepEqual(lines.slice(0, 10), [
     "WebFetch: fetched",
     `Path: ${details.path}`,
     `Absolute path: ${details.absolutePath}`,
@@ -364,6 +367,7 @@ test("9.1 the result lists the paths, status, title, URL, date, length, and a pr
     `Fetched at: ${details.fetchedAt}`,
     `Length: ${body.length} characters`,
     "Reformat: none",
+    `Timings: ${timings}`,
     "",
   ]);
   assert.equal(details.previewLength, 4000);

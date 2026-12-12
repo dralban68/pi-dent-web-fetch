@@ -1,6 +1,7 @@
 /**
  * The `WebFetch` tool (specs/web-fetch.md): registration (specs/web-fetch.md#tool), the call's flow over the
- * cache (specs/web-fetch.md#cache), the reformat (specs/web-fetch.md#reformat) and the result (specs/web-fetch.md#result).
+ * cache (specs/web-fetch.md#cache), its deadline and stages (specs/web-fetch.md#timeout-and-cap), the reformat
+ * (specs/web-fetch.md#reformat) and the result (specs/web-fetch.md#result).
  */
 
 import { readFileSync } from "node:fs";
@@ -21,14 +22,24 @@ import {
   writeEntryFiles,
   type Entry,
   type EntryPaths,
+  type EntryWrite,
   type Meta,
   type ReformatMeta,
+  type WriteOutcome,
 } from "./cache.ts";
 import type { Environment, WebConfig } from "./config.ts";
-import { contentKind, decodeBody, fileExtension } from "./decode.ts";
-import { WebFetchError, errorMessage } from "./errors.ts";
+import { contentKind, decodeBody, fileExtension, type ContentKind } from "./decode.ts";
+import {
+  STAGES,
+  WebFetchError,
+  WebFetchTimeoutError,
+  cancelledError,
+  errorMessage,
+  type Stage,
+  type TimeoutStage,
+} from "./errors.ts";
 import { extract } from "./extract.ts";
-import { fetchPage, systemResolver, type Resolver } from "./http.ts";
+import { fetchPage, systemResolver, type FetchResponse, type Resolver } from "./http.ts";
 import { chooseLocation, relativeUnder, type CacheLocation } from "./location.ts";
 import { resolveModelString } from "./model.ts";
 import {
@@ -42,10 +53,19 @@ import {
 } from "./pdf.ts";
 import { isReusable, reformat, type Registry } from "./reformat.ts";
 import { canonicalIp } from "./address.ts";
+import { boundTurns } from "./turns.ts";
 import { canonicalUrl, validateUrl } from "./url.ts";
 
 export const PREVIEW_CHARS = 4000;
 export const DEFAULT_MAX_AGE_HOURS = 24;
+/** The default of the `timeout` parameter, in seconds (`deadline` of specs/web-fetch.md#timeout-and-cap). */
+export const DEFAULT_TIMEOUT_SECONDS = 300;
+/** `idle` and the most `reserve` may be (specs/web-fetch.md#timeout-and-cap), in ms. */
+export const STAGE_LIMITS = { idle: 10_000, reserve: 2_000 } as const;
+/** How long a stage whose signal fired waits for its work to stop before it settles regardless. */
+const WATCHDOG_GRACE_MS = 500;
+/** The longest delay `setTimeout` honours; it fires at once above it. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 export const WebFetchSchema = Type.Object({
   url: Type.String({ description: "The http or https page to fetch" }),
@@ -65,6 +85,12 @@ export const WebFetchSchema = Type.Object({
     Type.String({
       description:
         'Where to cache: "project" (.pi/web-cache/ in the working directory), "session" (the session\'s temporary folder), or a folder path; omit it for the configured default',
+    }),
+  ),
+  timeout: Type.Optional(
+    Type.Number({
+      exclusiveMinimum: 0,
+      description: `Seconds the call may take; default ${DEFAULT_TIMEOUT_SECONDS}`,
     }),
   ),
 });
@@ -96,7 +122,25 @@ export interface WebFetchDetails {
   readonly previewLength: number;
   readonly reformat: ReformatMeta | null;
   readonly file: StoredFileDetails | null;
+  /** Milliseconds per name of the `Timings:` line (specs/web-fetch.md#details). */
+  readonly timings: Readonly<Record<string, number>>;
   readonly notices: readonly string[];
+}
+
+/** The `details` of a progress update (specs/web-fetch.md#progress). */
+export interface WebFetchProgress {
+  readonly stage: Stage;
+  readonly elapsedMs: number;
+}
+
+export type ProgressUpdate = (update: AgentToolResult<WebFetchProgress>) => void;
+
+/** The durations of specs/web-fetch.md#test-seam's `limits` this module uses, in ms. */
+export interface WebFetchLimits {
+  /** Replaces the default of the `timeout` parameter. */
+  readonly deadline?: number;
+  readonly idle?: number;
+  readonly reserve?: number;
 }
 
 /** The test seam of specs/web-fetch.md#test-seam. */
@@ -107,6 +151,9 @@ export interface WebFetchOptions {
   readonly env?: Environment;
   readonly homeDir?: string;
   readonly tmpDir?: string;
+  readonly limits?: WebFetchLimits;
+  /** The stage whose work never ends and ignores its signal. */
+  readonly stall?: Stage;
 }
 
 export interface CallContext {
@@ -115,6 +162,8 @@ export interface CallContext {
   readonly sessionManager?: { getSessionId(): string };
   /** Reports a warning of specs/web-fetch.md#cache-location to the UI, when there is one. */
   readonly warn?: (message: string) => void;
+  /** The update callback of specs/web-fetch.md#progress, when there is one. */
+  readonly onUpdate?: ProgressUpdate | undefined;
 }
 
 export interface WebFetchParams {
@@ -123,6 +172,7 @@ export interface WebFetchParams {
   readonly maxAgeHours?: number | undefined;
   readonly reformat?: boolean | undefined;
   readonly cache?: string | undefined;
+  readonly timeout?: number | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -139,6 +189,195 @@ function userAgent(): string {
 }
 
 const USER_AGENT = userAgent();
+
+function timerDelay(ms: number): number {
+  return Math.min(MAX_TIMER_MS, Math.max(0, ms));
+}
+
+/**
+ * One call's deadline, stages, progress and timings (specs/web-fetch.md#timeout-and-cap,
+ * specs/web-fetch.md#progress, specs/web-fetch.md#result-text).
+ */
+class CallClock {
+  readonly start: number;
+  readonly url: string;
+  readonly stall: Stage | undefined;
+  readonly deadlineMs: number;
+  readonly idleMs: number;
+  readonly reserveMs: number;
+  /** Fires at the deadline or on the caller's abort signal. */
+  readonly signal: AbortSignal;
+  private readonly caller: AbortSignal | undefined;
+  private readonly deadline = new AbortController();
+  private readonly timer: ReturnType<typeof setTimeout>;
+  private readonly timings = new Map<Stage, number>();
+  private readonly onUpdate: ProgressUpdate | undefined;
+  private current: Stage = "cache";
+
+  constructor(call: {
+    start: number;
+    url: string;
+    caller: AbortSignal | undefined;
+    deadlineMs: number;
+    limits: WebFetchLimits;
+    onUpdate: ProgressUpdate | undefined;
+    stall: Stage | undefined;
+  }) {
+    const { caller, deadlineMs, limits } = call;
+    this.start = call.start;
+    this.url = call.url;
+    this.stall = call.stall;
+    this.onUpdate = call.onUpdate;
+    this.caller = caller;
+    this.deadlineMs = deadlineMs;
+    this.idleMs = limits.idle ?? STAGE_LIMITS.idle;
+    // `reserve` is 2 s, or a tenth of the timeout when that is less.
+    this.reserveMs = Math.min(limits.reserve ?? STAGE_LIMITS.reserve, deadlineMs / 10);
+    this.timer = setTimeout(() => this.deadline.abort(), timerDelay(deadlineMs));
+    this.signal =
+      caller === undefined ? this.deadline.signal : AbortSignal.any([caller, this.deadline.signal]);
+  }
+
+  elapsed(): number {
+    return performance.now() - this.start;
+  }
+
+  /** Milliseconds left until `reserve` before the deadline: the extraction worker's bound. */
+  untilReserve(): number {
+    return this.deadlineMs - this.reserveMs - this.elapsed();
+  }
+
+  dispose(): void {
+    clearTimeout(this.timer);
+  }
+
+  /** Starts a stage: the progress update, and its time until the returned function is called. */
+  begin(stage: Stage): () => void {
+    this.current = stage;
+    const at = performance.now();
+    this.onUpdate?.({
+      content: [{ type: "text", text: `WebFetch: ${stage}` }],
+      details: { stage, elapsedMs: Math.floor(at - this.start) },
+    });
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.timings.set(stage, (this.timings.get(stage) ?? 0) + performance.now() - at);
+    };
+  }
+
+  /** The error of a stage whose signal fired now: cancelled on the caller's abort, else a timeout. */
+  failure(stage: Stage): WebFetchError {
+    if (this.caller?.aborted === true) return cancelledError();
+    return new WebFetchTimeoutError(stage, this.elapsed() / 1000, this.url);
+  }
+
+  /**
+   * Runs a stage: its work gets one signal, which fires on the caller's abort, at the deadline when
+   * `bounded`, and `idle` after the start when `idle`. Once it fires, the stage fails with
+   * `failure(stage)`; the watchdog settles it `WATCHDOG_GRACE_MS` later should the work not stop.
+   */
+  async run<T>(
+    stage: Stage,
+    bounds: { readonly deadline: boolean; readonly idle?: boolean },
+    work: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const end = this.begin(stage);
+    const sources: AbortSignal[] = [bounds.deadline ? this.signal : this.caller].filter(
+      (source): source is AbortSignal => source !== undefined,
+    );
+    const idle = new AbortController();
+    const idleTimer =
+      bounds.idle === true ? setTimeout(() => idle.abort(), timerDelay(this.idleMs)) : undefined;
+    sources.push(idle.signal);
+    const signal = AbortSignal.any(sources);
+    try {
+      const pending =
+        this.stall === stage
+          ? new Promise<T>(() => {})
+          : Promise.resolve().then(() => work(signal));
+      return await this.watch(signal, pending, () => this.failure(stage));
+    } finally {
+      clearTimeout(idleTimer);
+      end();
+    }
+  }
+
+  /** The `resolve`, `request` and `body` stages of the fetch, bounded by `idle` and the deadline. */
+  async fetch(
+    url: string,
+    options: WebFetchOptions,
+    validators: Meta | undefined,
+  ): Promise<FetchResponse> {
+    const stall: TimeoutStage | undefined =
+      this.stall === "resolve" || this.stall === "request" || this.stall === "body"
+        ? this.stall
+        : undefined;
+    const pending = fetchPage({
+      url,
+      userAgent: USER_AGENT,
+      validators,
+      signal: this.signal,
+      resolve: options.resolve ?? systemResolver,
+      allowedAddresses: new Set((options.allowedAddresses ?? []).map(canonicalIp)),
+      // The fetch over all hops has no budget of its own: it ends at the deadline.
+      limits: { fetch: timerDelay(this.deadlineMs - this.elapsed()), idle: this.idleMs },
+      onStage: (stage) => this.begin(stage),
+      stall,
+    });
+    try {
+      return await this.watch(this.signal, pending, () => this.failure(this.current));
+    } catch (error) {
+      // The request layer times its errors from its own start; the call's are from `execute`.
+      if (error instanceof WebFetchTimeoutError) {
+        throw new WebFetchTimeoutError(error.stage, this.elapsed() / 1000, this.url);
+      }
+      throw error;
+    }
+  }
+
+  /** `pending`, or the error `failure` gives when `signal` fires: at once if the work then ends, else after the grace. */
+  private watch<T>(signal: AbortSignal, pending: Promise<T>, failure: () => Error): Promise<T> {
+    return new Promise<T>((done, fail) => {
+      let fired: Error | undefined;
+      let grace: ReturnType<typeof setTimeout> | undefined;
+      const onFire = (): void => {
+        fired = failure();
+        const error = fired;
+        grace = setTimeout(() => fail(error), WATCHDOG_GRACE_MS);
+      };
+      const stop = (): void => {
+        clearTimeout(grace);
+        signal.removeEventListener("abort", onFire);
+      };
+      if (signal.aborted) onFire();
+      else signal.addEventListener("abort", onFire, { once: true });
+      pending.then(
+        (value) => {
+          stop();
+          if (fired === undefined) done(value);
+          else fail(fired);
+        },
+        (error: unknown) => {
+          stop();
+          fail(fired ?? error);
+        },
+      );
+    });
+  }
+
+  /** `Timings:` and `details.timings` (specs/web-fetch.md#result-text, specs/web-fetch.md#details). */
+  report(): Record<string, number> {
+    const timings: Record<string, number> = {};
+    for (const stage of STAGES) {
+      const ms = this.timings.get(stage);
+      if (ms !== undefined) timings[stage] = Math.round(ms);
+    }
+    timings.total = Math.round(this.elapsed());
+    return timings;
+  }
+}
 
 /** specs/web-fetch.md#result-text: the preview, not splitting a surrogate pair. */
 function preview(content: string): string {
@@ -184,6 +423,9 @@ function resultText(
     `Fetched at: ${details.fetchedAt}`,
     `Length: ${content.length} characters`,
     `Reformat: ${reformatState(details.reformat)}`,
+    `Timings: ${Object.entries(details.timings)
+      .map(([name, ms]) => `${name} ${ms} ms`)
+      .join(", ")}`,
     ...details.notices,
     "",
     shown,
@@ -199,6 +441,53 @@ interface Served {
   readonly status: FetchStatus;
 }
 
+/** What the `extract` stage takes from a text response (specs/web-fetch.md#content). */
+export interface ExtractInput {
+  readonly kind: ContentKind;
+  readonly body: Buffer;
+  readonly contentType: string | null;
+  readonly finalUrl: string;
+}
+
+export interface ExtractOutput {
+  readonly markdown: string;
+  readonly title: string | null;
+  readonly notices: readonly string[];
+}
+
+/**
+ * The work of the `extract` stage for a text response (specs/web-fetch.md#timeout-and-cap,
+ * specs/web-fetch.md#content), from character decoding to the extraction. `signal` fires at the
+ * deadline and on the caller's abort; `workerMs` is the time left until `reserve` before the
+ * deadline, the bound of the extraction worker (specs/web-fetch.md#extraction-worker). Today the
+ * extraction runs in this thread and cannot be stopped, so both are unused here; the extraction
+ * worker and its fallback replace the body of this function.
+ */
+export function extractStage(
+  input: ExtractInput,
+  _signal: AbortSignal,
+  _workerMs: number,
+): Promise<ExtractOutput> {
+  const notices: string[] = [];
+  const decoded = decodeBody(input.body, input.contentType, input.kind);
+  if (decoded.notice !== undefined) notices.push(decoded.notice);
+  const result = extract(input.kind, decoded.text, input.finalUrl);
+  notices.push(...result.notices);
+  return Promise.resolve({ markdown: result.markdown, title: result.title, notices });
+}
+
+/** The `write` stage (specs/web-fetch.md#writing): a write cut by its signal fails with the stage's timeout. */
+function writeStage(
+  clock: CallClock,
+  location: CacheLocation,
+  paths: EntryPaths,
+  entry: EntryWrite,
+): Promise<WriteOutcome> {
+  return clock.run("write", { deadline: true }, (signal) =>
+    writeEntryFiles(location, paths, entry, signal),
+  );
+}
+
 async function fetchAndStore(
   params: WebFetchParams,
   canonical: string,
@@ -206,22 +495,18 @@ async function fetchAndStore(
   previous: Entry | undefined,
   location: CacheLocation,
   notices: string[],
-  signal: AbortSignal | undefined,
+  clock: CallClock,
   options: WebFetchOptions,
-  extractionBudgetMs: number,
 ): Promise<Served> {
-  const response = await fetchPage({
-    url: canonical,
-    userAgent: USER_AGENT,
-    validators: params.refresh === true ? undefined : previous?.meta,
-    signal,
-    resolve: options.resolve ?? systemResolver,
-    allowedAddresses: new Set((options.allowedAddresses ?? []).map(canonicalIp)),
-  });
+  const response = await clock.fetch(
+    canonical,
+    options,
+    params.refresh === true ? undefined : previous?.meta,
+  );
   const now = new Date().toISOString();
   if (response.status === 304 && previous !== undefined) {
     const meta: Meta = { ...previous.meta, fetchedAt: now };
-    const written = await writeEntryFiles(location, paths, {
+    const written = await writeStage(clock, location, paths, {
       extracted: previous.extracted,
       content: previous.content,
       meta,
@@ -235,22 +520,9 @@ async function fetchAndStore(
     const fileName = `file.${fileExtension(response.contentType, response.finalUrl)}`;
     let markdown = "";
     if (kind === "pdf") {
-      const extraction = await extractPdf(response.body, {
-        timeoutMs: Math.max(0, extractionBudgetMs),
-        signal,
-      });
-      if (extraction.outcome === "failed") {
-        notices.push(noticeFailed(extraction.reason ?? "the extraction failed"));
-      }
-      if (extraction.outcome === "timeout") notices.push(NOTICE_TIMEOUT);
-      if (extraction.outcome === "page-limit") notices.push(NOTICE_PAGE_LIMIT);
-      markdown = pagesToMarkdown(extraction.pages);
-      if (
-        (extraction.outcome === "complete" || extraction.outcome === "page-limit") &&
-        markdown === ""
-      ) {
-        notices.push(NOTICE_NO_TEXT);
-      }
+      markdown = await clock.run("extract", { deadline: true }, (signal) =>
+        pdfMarkdown(response.body, notices, signal, clock),
+      );
     }
     const meta: Meta = {
       url: params.url,
@@ -268,7 +540,7 @@ async function fetchAndStore(
       extractedSha256: sha256(markdown),
       reformat: null,
     };
-    const stored = await writeEntryFiles(location, paths, {
+    const stored = await writeStage(clock, location, paths, {
       file: [filePath(paths.dir, fileName), response.body],
       extracted: markdown,
       content: markdown,
@@ -277,9 +549,18 @@ async function fetchAndStore(
     notices.push(...stored.notices);
     return { entry: { meta, extracted: markdown, content: markdown }, status: "fetched" };
   }
-  const decoded = decodeBody(response.body, response.contentType, kind);
-  if (decoded.notice !== undefined) notices.push(decoded.notice);
-  const result = extract(kind, decoded.text, response.finalUrl);
+  const result = await clock.run("extract", { deadline: true }, (signal) =>
+    extractStage(
+      {
+        kind,
+        body: response.body,
+        contentType: response.contentType,
+        finalUrl: response.finalUrl,
+      },
+      signal,
+      clock.untilReserve(),
+    ),
+  );
   notices.push(...result.notices);
   const meta: Meta = {
     url: params.url,
@@ -297,7 +578,7 @@ async function fetchAndStore(
     extractedSha256: sha256(result.markdown),
     reformat: null,
   };
-  const stored = await writeEntryFiles(location, paths, {
+  const stored = await writeStage(clock, location, paths, {
     extracted: result.markdown,
     content: result.markdown,
     meta,
@@ -307,6 +588,30 @@ async function fetchAndStore(
     entry: { meta, extracted: result.markdown, content: result.markdown },
     status: "fetched",
   };
+}
+
+/** The PDF's text (specs/web-fetch.md#pdf), its worker stopped `reserve` before the deadline at the latest. */
+async function pdfMarkdown(
+  body: Buffer,
+  notices: string[],
+  signal: AbortSignal,
+  clock: CallClock,
+): Promise<string> {
+  const timeoutMs = Math.min(EXTRACTION_BUDGET_MS - clock.elapsed(), clock.untilReserve());
+  const extraction = await extractPdf(body, { timeoutMs: Math.max(0, timeoutMs), signal });
+  if (extraction.outcome === "failed") {
+    notices.push(noticeFailed(extraction.reason ?? "the extraction failed"));
+  }
+  if (extraction.outcome === "timeout") notices.push(NOTICE_TIMEOUT);
+  if (extraction.outcome === "page-limit") notices.push(NOTICE_PAGE_LIMIT);
+  const markdown = pagesToMarkdown(extraction.pages);
+  if (
+    (extraction.outcome === "complete" || extraction.outcome === "page-limit") &&
+    markdown === ""
+  ) {
+    notices.push(NOTICE_NO_TEXT);
+  }
+  return markdown;
 }
 
 /** specs/web-fetch.md#reformat-model, specs/web-fetch.md#reuse: the reformat of the served entry, or a skip notice. */
@@ -359,34 +664,81 @@ async function applyReformat(
   return { meta: next, extracted: served.extracted, content: result.content };
 }
 
+/** The call's timeout in ms (specs/web-fetch.md#tool, specs/web-fetch.md#timeout-and-cap). */
+function callTimeoutMs(params: WebFetchParams, limits: WebFetchLimits): number {
+  const timeout = params.timeout;
+  if (timeout === undefined) return limits.deadline ?? DEFAULT_TIMEOUT_SECONDS * 1000;
+  if (!Number.isFinite(timeout) || timeout <= 0) {
+    throw new WebFetchError("input", "WebFetch: timeout must be a number above 0");
+  }
+  return timeout * 1000;
+}
+
 /** One call of the tool (specs/web-fetch.md#request, specs/web-fetch.md#cache, specs/web-fetch.md#content, specs/web-fetch.md#sanitizer, specs/web-fetch.md#reformat, specs/web-fetch.md#configuration, specs/web-fetch.md#result). */
 export async function runWebFetch(
   params: WebFetchParams,
   ctx: CallContext,
-  config: WebConfig,
+  config: WebConfig | (() => WebConfig),
   signal: AbortSignal | undefined,
   options: WebFetchOptions = {},
 ): Promise<AgentToolResult<WebFetchDetails>> {
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const maxAgeHours = params.maxAgeHours ?? DEFAULT_MAX_AGE_HOURS;
   if (!Number.isFinite(maxAgeHours) || maxAgeHours < 0) {
     throw new WebFetchError("input", "WebFetch: maxAgeHours must be a number of 0 or more");
   }
+  const limits = options.limits ?? {};
+  const deadline = callTimeoutMs(params, limits);
   const url = validateUrl(params.url);
   const canonical = canonicalUrl(url);
-  const location = chooseLocation({
-    cwd: ctx.cwd,
-    param: params.cache,
-    setting: config.cache,
-    env: options.env ?? process.env,
-    homeDir: options.homeDir ?? homedir(),
-    tmpDir: options.tmpDir ?? tmpdir(),
-    sessionId: ctx.sessionManager?.getSessionId(),
+  const clock = new CallClock({
+    start: startedAt,
+    url: canonical,
+    caller: signal,
+    deadlineMs: deadline,
+    limits,
+    onUpdate: ctx.onUpdate,
+    stall: options.stall,
   });
-  for (const warning of location.warnings) ctx.warn?.(warning);
-  const paths = entryPaths(ctx.cwd, location.dir, canonical);
-  const notices: string[] = [...location.notices];
-  const read = await readEntry(paths);
+  // specs/web-fetch.md#writing: a turn this call holds ends at the latest when the call settles.
+  const settled = new AbortController();
+  try {
+    return await boundTurns(settled.signal, () =>
+      runCall(params, ctx, config, clock, canonical, maxAgeHours, options),
+    );
+  } finally {
+    settled.abort();
+    clock.dispose();
+  }
+}
+
+async function runCall(
+  params: WebFetchParams,
+  ctx: CallContext,
+  config: WebConfig | (() => WebConfig),
+  clock: CallClock,
+  canonical: string,
+  maxAgeHours: number,
+  options: WebFetchOptions,
+): Promise<AgentToolResult<WebFetchDetails>> {
+  const notices: string[] = [];
+  const cached = await clock.run("cache", { deadline: true, idle: true }, async () => {
+    const webConfig = typeof config === "function" ? config() : config;
+    const location = chooseLocation({
+      cwd: ctx.cwd,
+      param: params.cache,
+      setting: webConfig.cache,
+      env: options.env ?? process.env,
+      homeDir: options.homeDir ?? homedir(),
+      tmpDir: options.tmpDir ?? tmpdir(),
+      sessionId: ctx.sessionManager?.getSessionId(),
+    });
+    for (const warning of location.warnings) ctx.warn?.(warning);
+    const paths = entryPaths(ctx.cwd, location.dir, canonical);
+    return { webConfig, location, paths, read: await readEntry(paths) };
+  });
+  const { webConfig, location, paths, read } = cached;
+  notices.push(...location.notices);
   if (read === "unreadable") notices.push(NOTICE_UNREADABLE);
   const entry = typeof read === "string" ? undefined : read;
 
@@ -403,9 +755,8 @@ export async function runWebFetch(
         entry,
         location,
         notices,
-        signal,
+        clock,
         options,
-        startedAt + EXTRACTION_BUDGET_MS - Date.now(),
       );
     } catch (error) {
       if (entry === undefined || !(error instanceof WebFetchError) || error.kind !== "fetch") {
@@ -414,6 +765,7 @@ export async function runWebFetch(
       // specs/web-fetch.md#stale-copy: a cut write, or one that renamed a file before it failed,
       // leaves the entry it described unreadable, so it serves no stale copy.
       if (error instanceof CacheWriteError && !error.intact) throw error;
+      if (error instanceof WebFetchTimeoutError && error.stage === "write") throw error;
       notices.push(
         `Refetch failed (${error.message}); serving the copy fetched at ${entry.meta.fetchedAt}.`,
       );
@@ -424,7 +776,11 @@ export async function runWebFetch(
   let final = served.entry;
   // specs/web-fetch.md#reformat-model: only a call whose `reformat` is `true` requests the reformat.
   if (params.reformat === true) {
-    final = await applyReformat(final, config, ctx, location, paths, notices, signal);
+    // Temporary deviation from specs/web-fetch.md#timeout-and-cap while the reformat is redesigned:
+    // the in-call reformat runs outside the deadline, ended only by the caller's abort signal.
+    final = await clock.run("reformat", { deadline: false }, (signal) =>
+      applyReformat(final, webConfig, ctx, location, paths, notices, signal),
+    );
   }
   const meta = final.meta;
   const storedFile =
@@ -456,6 +812,7 @@ export async function runWebFetch(
     previewLength: shown.length,
     reformat: final.meta.reformat,
     file: storedFile,
+    timings: clock.report(),
     notices,
   };
   const text = resultText(details, paths.relativeContent !== undefined, final.content, shown);
@@ -470,7 +827,7 @@ function isDetails(value: unknown): value is WebFetchDetails {
 export function createWebFetchTool(
   config: () => WebConfig,
   options: WebFetchOptions = {},
-): ToolDefinition<typeof WebFetchSchema, WebFetchDetails> {
+): ToolDefinition<typeof WebFetchSchema, WebFetchDetails | WebFetchProgress> {
   // specs/web-fetch.md#cache-location: each distinct warning is reported once per extension instance.
   const warned = new Set<string>();
   return {
@@ -479,7 +836,7 @@ export function createWebFetchTool(
     description: WEBFETCH_DESCRIPTION,
     promptSnippet: "Fetch a web page as Markdown, cached in the working folder",
     parameters: WebFetchSchema,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const warn = (message: string): void => {
         if (!ctx.hasUI || warned.has(message)) return;
         warned.add(message);
@@ -490,15 +847,19 @@ export function createWebFetchTool(
         modelRegistry: ctx.modelRegistry,
         sessionManager: ctx.sessionManager,
         warn,
+        onUpdate,
       };
-      return runWebFetch(params, call, config(), signal, options);
+      // specs/web-fetch.md#timeout-and-cap: the configuration is read in the `cache` stage.
+      return runWebFetch(params, call, config, signal, options);
     },
     renderCall(args) {
       return new Text(`WebFetch ${args.url}`, 0, 0);
     },
-    renderResult(result) {
+    renderResult(result, renderOptions) {
       const details = result.details;
-      if (isDetails(details)) return new Text(`${details.status} ${details.path}`, 0, 0);
+      if (!renderOptions.isPartial && isDetails(details)) {
+        return new Text(`${details.status} ${details.path}`, 0, 0);
+      }
       const first = result.content[0];
       return new Text(first !== undefined && first.type === "text" ? first.text : "", 0, 0);
     },

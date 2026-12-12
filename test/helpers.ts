@@ -9,7 +9,13 @@ import type { TestContext } from "node:test";
 
 import type { WebConfig } from "../lib/config.ts";
 import type { Registry } from "../lib/reformat.ts";
-import { runWebFetch, type WebFetchParams } from "../lib/tool.ts";
+import type { Stage } from "../lib/errors.ts";
+import {
+  runWebFetch,
+  type ProgressUpdate,
+  type WebFetchLimits,
+  type WebFetchParams,
+} from "../lib/tool.ts";
 
 export type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
@@ -126,6 +132,10 @@ export interface CallOptions {
   readonly tmpDir?: string;
   readonly sessionId?: string;
   readonly warn?: (message: string) => void;
+  /** specs/web-fetch.md#test-seam: shorter durations, and a stage that never ends. */
+  readonly limits?: WebFetchLimits;
+  readonly stall?: Stage;
+  readonly onUpdate?: ProgressUpdate;
 }
 
 /** Calls the tool's core with the test seam allowing the loopback server. */
@@ -137,6 +147,7 @@ export function call(cwd: string, params: WebFetchParams, options: CallOptions =
       modelRegistry: options.registry ?? noModel,
       sessionManager: { getSessionId: () => options.sessionId ?? "test-session" },
       ...(options.warn === undefined ? {} : { warn: options.warn }),
+      ...(options.onUpdate === undefined ? {} : { onUpdate: options.onUpdate }),
     },
     options.config ?? { diagnostics: [] },
     options.signal,
@@ -146,6 +157,8 @@ export function call(cwd: string, params: WebFetchParams, options: CallOptions =
       homeDir: options.homeDir ?? join(cwd, "no-home"),
       tmpDir: options.tmpDir ?? join(cwd, "no-tmp"),
       ...(options.resolve === undefined ? {} : { resolve: options.resolve }),
+      ...(options.limits === undefined ? {} : { limits: options.limits }),
+      ...(options.stall === undefined ? {} : { stall: options.stall }),
     },
   );
 }
