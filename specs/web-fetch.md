@@ -91,7 +91,8 @@ The library MUST provide a factory that builds the tool from these options:
 | `events`           | an event bus: an object with `emit(channel, data)`                      | none: every reformat task runs standalone      |
 
 A key of `limits` replaces the duration this spec names with that key in code font: `deadline`,
-the default of the `timeout` parameter, `idle` and `reserve`
+the default of the `timeout` parameter, `idle` and `reserve` (which then applies as given, without
+the tenth of the timeout)
 ([deadline, cancellation and size cap](#timeout-and-cap)), `chunk`
 ([completion](#completion)), `heartbeat` and `budget` ([task](#reformat-task)) and `orphan`
 ([reuse and resume](#reuse)). With `stall`, the work of the named stage never ends and ignores its

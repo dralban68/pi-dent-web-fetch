@@ -40,9 +40,9 @@ function hugePage(): string {
  * `reserve` is at most a tenth of the deadline (specs/web-fetch.md#timeout-and-cap), so 1500 ms of
  * reserve needs a 15 s deadline.
  */
-const AT_EXTRACT = { deadline: 15_000, reserve: 1500, idle: 10_000 } as const;
+const AT_EXTRACT = { deadline: 2000, reserve: 1500, idle: 10_000 } as const;
 /** The limits of the tests whose extraction is stalled rather than deep: the same bound. */
-const AT_STALL = { deadline: 15_000, reserve: 1500, idle: 10_000 } as const;
+const AT_STALL = { deadline: 2000, reserve: 1500, idle: 10_000 } as const;
 /** A `reserve` far smaller than the fallback's work: it cannot be done at the deadline. */
 const AT_FALLBACK = { deadline: 500, reserve: 10, idle: 10_000 } as const;
 

@@ -263,8 +263,9 @@ class CallClock {
     this.caller = caller;
     this.deadlineMs = deadlineMs;
     this.idleMs = limits.idle ?? STAGE_LIMITS.idle;
-    // `reserve` is 2 s, or a tenth of the timeout when that is less.
-    this.reserveMs = Math.min(limits.reserve ?? STAGE_LIMITS.reserve, deadlineMs / 10);
+    // `reserve` is 2 s, or a tenth of the timeout when that is less; a seam `limits.reserve` applies
+    // as given (specs/web-fetch.md#test-seam).
+    this.reserveMs = limits.reserve ?? Math.min(STAGE_LIMITS.reserve, deadlineMs / 10);
     this.cancelDeadline = stepTimer(deadlineMs, () => this.deadline.abort());
     this.signal =
       caller === undefined ? this.deadline.signal : AbortSignal.any([caller, this.deadline.signal]);
