@@ -50,8 +50,15 @@ non-finite `maxAgeHours` with the tool error `WebFetch: maxAgeHours must be a nu
 It MUST declare the two values of `action` as an enumeration, and refuse any other with the tool
 error `WebFetch: action must be "fetch" or "reformat"`. It MUST
 declare `exclusiveMinimum: 0` and no maximum for `timeout`, and refuse a `timeout` of 0 or less or
-a non-finite one with the tool error `WebFetch: timeout must be a number above 0`. These errors
-are raised before the URL checks of [URL validation](#url-validation).
+a non-finite one with the tool error `WebFetch: timeout must be a number above 0`.
+
+The parameters `reformat` and `wait` of earlier versions were removed. The schema MUST let both
+reach `execute` with any value, and the tool MUST refuse a call that carries `reformat`, whatever
+its value, with the tool error `WebFetch: reformat was removed; pass action: "reformat"`, else
+one that carries `wait` with `WebFetch: wait was removed; follow the task with the Task tool`.
+
+The errors of this section are raised before the URL checks of
+[URL validation](#url-validation), those of the removed parameters first.
 
 ### 2.2 Package {#package}
 
@@ -203,6 +210,10 @@ task's budget ([task](#reformat-task)), and bounds no stage of the call. `idle` 
 fetch over all hops has no budget of its own: it ends at the deadline.
 Everything a call does before it returns belongs to a stage.
 
+A deadline, or a task's budget ([task](#reformat-task)), further away than 2147483647 ms, the
+longest delay a timer takes, MUST be awaited in steps of at most that length, so that it fires at
+its time and not before.
+
 Each stage's work gets one signal, which fires on the caller's abort signal, at the stage's bound
 and at the deadline, whichever comes first. When it fires,
 the work MUST stop: the connection is destroyed, and [extraction worker](#extraction-worker) and
@@ -219,8 +230,8 @@ worker stopped at its bound; a cut `write` serves no stale copy
 ([request and model](#reformat-model)).
 
 A watchdog covers a stage that does not stop: `execute` MUST settle within 1000 ms after the
-deadline whatever a stage does, one that ignores its signal included, with the outcome stated
-above for the stage then running.
+bound of the running stage, or the deadline, whichever comes first, whatever the stage does, one
+that ignores its signal included, with the outcome stated above for that stage.
 
 Within 1000 ms of the caller's abort signal, at any stage, the call ends with the
 tool error `WebFetch: cancelled` and serves no stale copy. A running reformat task goes on
@@ -404,8 +415,10 @@ time the tool writes it.
 The stored file is written as bytes, the others as UTF-8 text. A reader never sees a partly
 written file.
 
-Within one extension instance, the reads and writes of one entry take turns, and no two turns of
-an entry overlap. A turn covers one read of the entry; or one write, from its first rename to that
+Within one process, the reads and writes of one entry take turns, and no two turns of an entry
+overlap, whichever extension instances of the process make them: the turns, and the running
+tasks of [reuse and resume](#reuse), are kept once per process, by the entry directory's absolute
+path. A turn covers one read of the entry; or one write, from its first rename to that
 of `meta.json`; or, for [reuse and resume](#reuse), the read of `reformat` through the `register`
 request or the start in this process. It ends when that work ends, or at the latest when the call
 that holds it settles, whatever its write does then. Each
@@ -880,8 +893,13 @@ and `modelRegistry`. The value `run` resolves to, `{ status, result }` with `sta
 that text. A job that has not settled 1000 ms after its signal aborted is settled by pi-dent.
 
 The tool MUST use `extension` `pi-dent-web-fetch`, as `key` the absolute path of the entry
-directory, as `label` `Reformat <canonical URL> (<reformat model string>)`, and as `toolCallId`
+directory, as `label` `Reformat <canonical URL> (<model>)`, and as `toolCallId` the call's.
+`<model>` is the reformat model string of the task the process runs for the entry (below), else
 the call's.
+
+The process keeps, for each entry a reformat task of any of its extension instances runs for,
+that task's reformat model string and budget, from the `register` request or the standalone
+start until the task ends.
 
 A call that passed the checks of [request and model](#reformat-model) emits a `probe`, at each
 call. No `result` means standalone: the task runs in this process with no task row. A `result`
@@ -889,8 +907,8 @@ other than `{ ok: true, api: 1 }` is the tool error
 `WebFetch: cannot register the reformat task: unexpected probe answer`.
 
 A `reformat` whose `state` is `running` is orphaned when its `updatedAt` is more than 90 s
-(`orphan`) old and no live job has the entry's key (`find`; standalone: no task of this extension
-instance runs for the entry); wherever this spec reads a state, an orphaned one counts as
+(`orphan`) old and no live job has the entry's key (`find`; standalone: no task of this process
+runs for the entry); wherever this spec reads a state, an orphaned one counts as
 `interrupted`.
 
 The call then reads the entry's `reformat` and acts in one turn of the entry
@@ -903,15 +921,18 @@ The call then reads the entry's `reformat` and acts in one turn of the entry
    reformats the entry. No task starts, and the call adds the notice
    `Reformat by <the entry's reformat.model> is running in another process; not started.`
 3. Otherwise the call emits `register`, or standalone starts the task in this process unless a
-   task of this extension instance already runs for the entry, which it then joins. `{ ok: false,
+   task of this process already runs for the entry, which it then joins. `{ ok: false,
    error }` is the tool error `WebFetch: cannot register the reformat task: <error>`; no task
-   runs in this process instead. A call that joined while the entry's `reformat` is `running`
-   with another `model` adds the notice
-   `Reformat by <the entry's reformat.model> already running; <the call's reformat model string> not started.`
+   runs in this process instead. A call that joined a task whose model string is not its own
+   adds the notice
+   `Reformat by <the task's model string> already running; <the call's reformat model string> not started.`
+   A call that joined a task whose budget is not the call's `timeout`, 900 s when absent, adds
+   the notice `Joined task <taskId>; its budget of <seconds> s is kept.`, `<taskId>` being
+   `in this process` standalone and `<seconds>` the task's budget.
 
 The call does not wait for the task: it returns the entry with the `Reformat:` line of
 [text](#result-text). At most one task runs per entry key within one job table of pi-dent, and
-standalone within one extension instance.
+standalone within one process.
 
 A task sends only the chunks that have no valid chunk file ([task](#reformat-task)), so an
 interrupted task is resumed, and a retry sends only the chunks lost to `model error` or
@@ -1123,7 +1144,9 @@ applies:
   last write failed.
 
 `report` in `meta.json` ([entry layout](#entry-layout)) is this text, written by the task's last
-write; standalone it is the only place the text goes.
+write; standalone it is the only place the text goes. When a standalone task's last write fails
+and the call that started it had a UI, the extension MUST send the text's first line through
+`notify` at level `warning`, as `pi-dent-web-fetch: <first line>`.
 
 A call for the URL, with either `action`, shows the entry's state in its `Reformat:` line
 ([text](#result-text)) and `details.reformat`. A call that returns the state `interrupted` and
@@ -1193,7 +1216,8 @@ the display path ([location](#cache-location)), so it is absolute when the file 
 only when the entry's `plainText` is `true`.
 
 `<status>` is `fetched`, `cached`, `revalidated` or `stale`. For a call that started or joined a
-task ([reuse and resume](#reuse)), `<reformat state>` is `<the call's reformat model string>: `
+task ([reuse and resume](#reuse)), `<reformat state>` is the task's reformat model string, which
+for a joined task can differ from the call's, then `: `,
 followed by `task <taskId> started`, by `task <taskId> joined`, or, standalone, by
 `running in this process without a task row; its state is in <display path of meta.json>`. For
 every other call it is, by the entry's
@@ -1309,7 +1333,11 @@ under 5 s each, and cover:
 
 - the `timeout` parameter: a stalled body ended at a `timeout` shorter than `deadline`; a body
   that outlasts `deadline` fetched under a longer `timeout`; the tool error for 0, a negative and
-  a non-finite `timeout`; the schema's `exclusiveMinimum` and absent maximum;
+  a non-finite `timeout`; the schema's `exclusiveMinimum` and absent maximum; a `timeout` of
+  3600 with `stall` `resolve` settling within `idle` plus 1000 ms; a `timeout` above 2147484,
+  under a faked clock, not ended before its time, and ended at it;
+- the removed parameters: `reformat` and `wait`, each with any value, refused with its tool error
+  before the URL checks, `reformat` winning when both are given;
 
 - the deadline invariant: for each stage of [deadline, cancellation and size cap](#timeout-and-cap), a call with `stall` set to it
   settles within `deadline` plus 1000 ms: for `extract` with no entry, with the fallback and its
@@ -1350,8 +1378,10 @@ progress and the settled value; they set `limits` so that each runs in under 5 s
   `progressAt`, a `timed out` chunk included, `content.md` is still the extraction, and
   `progress` got the counts and the line;
 - join: two calls at once for one URL, and a call while the task runs, give one `run`, each
-  chunk sent once, and the same task ID with `joined`; the notice of a joining call with
-  another model;
+  chunk sent once, and the same task ID with `joined`, also from a second tool instance of the
+  process; a joining call with another model: its notice, the task's model in its `Reformat:`
+  line and in the `label`; one with another `timeout`: the budget notice, and the budget kept;
+  a budget above 2147484 s, under a faked clock, not reached early;
 - reuse: a call for a `done` entry of the same model emits no `register`; a call with `action`
   `fetch` emits nothing and shows the state;
 - budget: a model slower than the budget settles the task `completed` with the time-limit line,
@@ -1362,6 +1392,7 @@ progress and the settled value; they set `limits` so that each runs in under 5 s
 - standalone: with no `events`, and with a bus that leaves `probe` unanswered, the task runs
   with the call's `modelRegistry`, the result has the standalone `Reformat:` line, `meta.json`
   ends `done` with `report`, and `session_shutdown` with chunks in flight leaves `interrupted`;
+  a failing last write sends the `notify` warning;
 - `register` answered `{ ok: false, error }`: the tool error with that text, no completion and no
   `reformat` written; an unexpected `probe` answer: its tool error;
 - model: each completion looks the model up by `find` in the controller's registry, not the
@@ -1414,7 +1445,7 @@ package declared in `dependencies` or `peerDependencies`.
   pi-dent's boot snapshot, so after a configuration change the two can differ until reload.
 - A BOM is not considered in character decoding.
 - Two calls for one URL at once both fetch, and the later write replaces the earlier. Reads and
-  writes of one entry take turns within one extension instance only: with two processes sharing a
+  writes of one entry take turns within one process only: with two processes sharing a
   cache directory, a reader can find an entry between two renames and replace it as unreadable,
   the processes can overwrite each other's `meta.json`, and both can take over one orphaned task.
 - A cut write over an entry of an older version that holds `extracted.md` is not detected, because
@@ -1424,10 +1455,11 @@ package declared in `dependencies` or `peerDependencies`.
   cannot join it, and after `orphan` can start a second one beside a task that stalled.
 - The limit of 4 completions is per extension instance; child sessions load instances of their
   own, so a session tree can run more.
-- A joining call learns the running task's model from `meta.json`; before that task's first write
-  a call with another model joins without the notice.
+- When `register` joins a job the process's record of running tasks does not hold, or creates one
+  beside a task it holds (two job tables in one process), the `label`, the `Reformat:` line and
+  the two join notices follow the record, not the job.
 - Standalone, a task cannot be cancelled before the session ends, its result text goes to `report`
-  only and is lost when the last write fails, and it uses the call's `modelRegistry` after that
+  only, reaches nobody when the last write fails in a session without a UI, and it uses the call's `modelRegistry` after that
   call returned, for which the host states no lifetime.
 - The host's documentation does not say that it awaits `session_shutdown` handlers, or for how
   long; its version 1.5.2 awaits them. Under a host that does not, a standalone task's
