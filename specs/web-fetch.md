@@ -5,13 +5,14 @@
 This spec defines the `WebFetch` tool that the pi-dent-web-fetch extension registers: how it fetches an
 http or https URL, the network guard, the deadline of a call, the sanitizer that keeps hidden text
 out of the result, the conversion to Markdown, the optional reformat by a second model, run as a
-background task, with its exact-content check, the cache and its location, the configuration, and
+background task of pi-dent, with its exact-content check, the cache and its location, the configuration, and
 the tool result.
 
 Host API relied on: an extension registers a tool with a `name`, `label`, `description`, a
-parameter schema and an `execute` function. `execute` receives the validated parameters, an abort
+parameter schema and an `execute` function. `execute` receives the tool-call ID, the validated parameters, an abort
 signal and a context whose `cwd` is the session's working directory and whose `modelRegistry`
-lists the host's models (`getAll`), says whether a model has configured auth (`hasConfiguredAuth`)
+lists the host's models (`getAll`), gives one by provider and id (`find`, undefined when it has
+none), says whether a model has configured auth (`hasConfiguredAuth`)
 and runs one completion (`streamSimple`, given a model, a system prompt, messages, an abort signal,
 a reasoning level and a token limit, and yielding a final message with its content and a stop
 reason). A model has a `provider`, an `id` and `maxTokens`, its output limit in tokens. `execute`
@@ -23,11 +24,9 @@ call also says whether the session has a UI (`hasUI`), gives the `notify` API, a
 session's id through `sessionManager.getSessionId()`. `execute` also receives an update callback,
 which can be absent: it takes a partial result (`content` and `details`) and shows it while the
 call runs. The host fires `session_shutdown` before it tears a session down, and awaits the
-extension's handler first. Its `sendMessage` API
-puts a custom message (`customType`, `content`, `display`, `details`) into the session, where the
-model reads it; with the options `deliverAs: "steer"` and `triggerTurn: true` the message reaches a
-running agent before its next model call and starts a turn of an idle one. The host offers an
-extension no registry of background tasks.
+extension's handler first. The event bus of an extension instance carries requests between the
+extensions loaded with it: its `emit(channel, data)` calls each listener of the channel with
+`data` before it returns, and calls nothing when the channel has no listener.
 
 In this spec, cwd means the context's `cwd` of the call.
 
@@ -37,20 +36,19 @@ In this spec, cwd means the context's `cwd` of the call.
 
 The extension MUST register exactly one tool, with `name` `WebFetch` and `label` `Web Fetch`.
 
-| Parameter     | Type    | Required | Default                     | Meaning                                                                                                           |
-| ------------- | ------- | -------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `url`         | string  | yes      |                             | The page to fetch                                                                                                 |
-| `refresh`     | boolean | no       | `false`                     | Fetch unconditionally, even when fresh ([freshness](#freshness))                                                  |
-| `maxAgeHours` | number  | no       | `24`                        | Freshness limit in hours, minimum 0 (inclusive)                                                                   |
-| `reformat`    | boolean | no       | `false`                     | Start or resume the reformat of the Markdown by the reformat model ([reformat](#reformat))                        |
-| `wait`        | number  | no       | `0`                         | Seconds to wait for the entry's reformat task, 0 to 600, both inclusive ([following a task](#reformat-progress))  |
-| `cache`       | string  | no       | [location](#cache-location) | The cache location ([location](#cache-location))                                                                  |
-| `timeout`     | number  | no       | `300`                       | Seconds the call may take, above 0, with no upper limit ([deadline, cancellation and size cap](#timeout-and-cap)) |
+| Parameter     | Type    | Required | Default                     | Meaning                                                                                                                                                                           |
+| ------------- | ------- | -------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`         | string  | yes      |                             | The page to fetch                                                                                                                                                                 |
+| `refresh`     | boolean | no       | `false`                     | Fetch unconditionally, even when fresh ([freshness](#freshness))                                                                                                                  |
+| `maxAgeHours` | number  | no       | `24`                        | Freshness limit in hours, minimum 0 (inclusive)                                                                                                                                   |
+| `action`      | string  | no       | `fetch`                     | `fetch`, or `reformat`: fetch, then start, resume or join the entry's reformat task ([reformat](#reformat))                                                                       |
+| `cache`       | string  | no       | [location](#cache-location) | The cache location ([location](#cache-location))                                                                                                                                  |
+| `timeout`     | number  | no       | `300`; `900` for `reformat` | Seconds, above 0, with no upper limit: the call's timeout ([deadline, cancellation and size cap](#timeout-and-cap)), or for `reformat` the task's budget ([task](#reformat-task)) |
 
 The schema MUST declare `minimum: 0` for `maxAgeHours`; the tool MUST also refuse a negative or
 non-finite `maxAgeHours` with the tool error `WebFetch: maxAgeHours must be a number of 0 or more`.
-It MUST likewise declare `minimum: 0` and `maximum: 600` for `wait`, and refuse any other or
-non-finite `wait` with the tool error `WebFetch: wait must be a number from 0 to 600`. It MUST
+It MUST declare the two values of `action` as an enumeration, and refuse any other with the tool
+error `WebFetch: action must be "fetch" or "reformat"`. It MUST
 declare `exclusiveMinimum: 0` and no maximum for `timeout`, and refuse a `timeout` of 0 or less or
 a non-finite one with the tool error `WebFetch: timeout must be a number above 0`. These errors
 are raised before the URL checks of [URL validation](#url-validation).
@@ -83,18 +81,19 @@ The library MUST provide a factory that builds the tool from these options:
 | `tmpDir`           | string, an absolute path                                                | the system temporary folder (`os.tmpdir()`)    |
 | `limits`           | an object of numbers, each a duration in ms                             | each duration's stated value                   |
 | `stall`            | a stage name of [deadline, cancellation and size cap](#timeout-and-cap) | none                                           |
+| `events`           | an event bus: an object with `emit(channel, data)`                      | none: every reformat task runs standalone      |
 
 A key of `limits` replaces the duration this spec names with that key in code font: `deadline`,
 the default of the `timeout` parameter, `idle` and `reserve`
 ([deadline, cancellation and size cap](#timeout-and-cap)), `chunk`
-([completion](#completion)), `heartbeat` ([task](#reformat-task)) and `orphan`
+([completion](#completion)), `heartbeat` and `budget` ([task](#reformat-task)) and `orphan`
 ([reuse and resume](#reuse)). With `stall`, the work of the named stage never ends and ignores its
 signal; for `extract`, that work is the extraction in its worker, not the fallback
 ([extraction worker](#extraction-worker)).
 
 An address in `allowedAddresses`, compared after normalisation to its canonical text form, is
 exempt from [address guard](#address-guard). `env`, `homeDir` and `tmpDir` are the environment, home folder and
-temporary folder of [location](#cache-location). `index.ts` MUST call the factory with no option, and the extension
+temporary folder of [location](#cache-location). `index.ts` MUST call the factory with `events` set to the host's event bus and no other option, and the extension
 MUST NOT set any option from a tool parameter, an environment variable or a configuration key.
 
 > Note (non-normative): tests serve pages from a loopback `node:http` server, which the guard would
@@ -195,15 +194,14 @@ does not need does not run:
 | `body`     | Reading the body of the last hop                                                                                           | `idle` after the last byte received from the network, or after the headers before the first |
 | `extract`  | [Content](#content), from character decoding to the extraction                                                             | the deadline; `reserve` before it for the worker ([extraction worker](#extraction-worker))  |
 | `write`    | Writing the entry ([writing](#writing))                                                                                    | the deadline                                                                                |
-| `reformat` | Starting the reformat ([request and model](#reformat-model)), from the model's resolution to the task's first write        | the deadline                                                                                |
+| `reformat` | Starting the reformat ([request and model](#reformat-model)), from the model's resolution to the `register` request        | the deadline                                                                                |
 
-The deadline is the call's timeout after `execute` was called, plus the time spent in the wait of
-[following a task](#reformat-progress). The timeout is the `timeout` parameter in seconds, 300 s
-(`deadline`) when it is absent; no other limit caps it, and it bounds this call only, not a
-reformat task. `idle` is 10 s. `reserve` is 2 s, or a tenth of the timeout when that is less. The
+The deadline is the call's timeout after `execute` was called. For `action` `fetch` the timeout is
+the `timeout` parameter in seconds, 300 s (`deadline`) when it is absent, and no other limit caps
+it. For `action` `reformat` the timeout is always `deadline`: the `timeout` parameter is then the
+task's budget ([task](#reformat-task)), and bounds no stage of the call. `idle` is 10 s. `reserve` is 2 s, or a tenth of the timeout when that is less. The
 fetch over all hops has no budget of its own: it ends at the deadline.
-Reading the entry after the wait is the `cache` stage again. Everything a call does before it
-returns belongs to a stage or to the wait.
+Everything a call does before it returns belongs to a stage.
 
 Each stage's work gets one signal, which fires on the caller's abort signal, at the stage's bound
 and at the deadline, whichever comes first. When it fires,
@@ -224,7 +222,7 @@ A watchdog covers a stage that does not stop: `execute` MUST settle within 1000 
 deadline whatever a stage does, one that ignores its signal included, with the outcome stated
 above for the stage then running.
 
-Within 1000 ms of the caller's abort signal, at any stage or in the wait, the call ends with the
+Within 1000 ms of the caller's abort signal, at any stage, the call ends with the
 tool error `WebFetch: cancelled` and serves no stale copy. A running reformat task goes on
 ([task](#reformat-task)).
 
@@ -357,7 +355,7 @@ The entry holds these files, the first three in UTF-8:
 | `fileSha256`      | string or null | SHA-256 of the stored file, in the same form, null when the entry stores no file                                |
 | `plainText`       | boolean        | `true` when the extraction is the fallback of [extraction worker](#extraction-worker)                           |
 | `contentModel`    | string or null | The reformat model string of the task whose output `content.md` holds; null when `content.md` is the extraction |
-| `reformat`        | object or null | null when no reformat task has started on this extraction; else the object below                                |
+| `reformat`        | object or null | null when no reformat task has started on this extraction; else the object below, written by the last one       |
 
 | `reformat` field | Type           | Value                                                                                                                                                                                                                                                                                                 |
 | ---------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -368,6 +366,7 @@ The entry holds these files, the first three in UTF-8:
 | `progressAt`     | string or null | Time the task's last chunk settled; `startedAt` before the first                                                                                                                                                                                                                                      |
 | `updatedAt`      | string or null | Time the task last wrote `meta.json`                                                                                                                                                                                                                                                                  |
 | `finishedAt`     | string or null | Time `state` left `running`; null while `running`                                                                                                                                                                                                                                                     |
+| `report`         | string or null | The task's result text ([progress and settlement](#reformat-progress)); null while `running`, and in an object written by an older version, where it can be absent                                                                                                                                    |
 | `chunks`         | number         | Chunk count ([chunks](#chunks))                                                                                                                                                                                                                                                                       |
 | `pending`        | number         | Chunks not settled yet; 0 when `done`                                                                                                                                                                                                                                                                 |
 | `reformatted`    | number         | Chunks that passed the check ([exact-content check](#exact-content-check))                                                                                                                                                                                                                            |
@@ -407,9 +406,9 @@ written file.
 
 Within one extension instance, the reads and writes of one entry take turns, and no two turns of
 an entry overlap. A turn covers one read of the entry; or one write, from its first rename to that
-of `meta.json`; or, for [reuse and resume](#reuse), the read of `reformat` through the task's
-first write. It ends when that work ends, or at the latest when the call that holds it settles,
-whatever its write does then. A wait ([following a task](#reformat-progress)) holds no turn. Each
+of `meta.json`; or, for [reuse and resume](#reuse), the read of `reformat` through the `register`
+request or the start in this process. It ends when that work ends, or at the latest when the call
+that holds it settles, whatever its write does then. Each
 `meta.json` write starts from the latest one, so a revalidation and a task lose none of each
 other's fields.
 
@@ -823,66 +822,104 @@ rendering, which the tool does not do. Text in annotations and form fields is no
 
 ## 7. Reformat {#reformat}
 
-The reformat has a second model fix the Markdown structure of the extraction, in a background
-task that outlives the call that starts it ([task](#reformat-task)). Its output is
+The reformat has a second model fix the Markdown structure of the extraction. It is an operation
+of its own, requested by `action` `reformat`, and runs in a background task that outlives the call
+that starts it ([task](#reformat-task)). Its output is
 accepted only chunk by chunk, where the exact-content check ([exact-content check](#exact-content-check)) proves it holds the same text,
 code and URLs, so the model can rearrange formatting but cannot add, drop or change content.
 
 ### 7.1 Request and model {#reformat-model}
 
-A call requests the reformat exactly when its `reformat` parameter is `true`. `web.reformatModel`
-([configuration](#configuration)) names the model and requests nothing. The reformat model string
-is `web.reformatModel`. It MUST be
+A call requests the reformat exactly when its `action` is `reformat`. Such a call first does
+everything a call with `action` `fetch` does, and then runs the `reformat` stage
+([deadline, cancellation and size cap](#timeout-and-cap)) on the entry it serves, with any status.
+`web.reformatModel` ([configuration](#configuration)) names the model and requests nothing. The
+reformat model string is `web.reformatModel`. It MUST be
 parsed and resolved per [pi-dent model-string], Sections 1 to 4: concrete selectors, class
 references through `modelClasses`, the `fallback` class and the thinking suffix, against the
 inventory `modelRegistry.getAll()` and the `modelClasses` value of the configuration ([configuration](#configuration)).
-Its reasoning level is the resolved thinking level. Each call resolves it anew.
+Its reasoning level is the resolved thinking level. Each call resolves it anew, and keeps of the
+resolved model only its `provider`, `id` and `maxTokens`: a task holds no model object.
 `modelClasses` diagnostics are pi-dent's; this extension reports none.
 
-A call that requests the reformat runs the `reformat` stage
-([deadline, cancellation and size cap](#timeout-and-cap)) once [cache](#cache) has produced the
-entry to serve, with any status: first the checks of the table below, then the case of
-[reuse and resume](#reuse). When the reformat cannot start, the tool MUST serve the entry as
-[cache](#cache) left it and add the notice `Reformat skipped: <reason>.`, with the first reason
-that applies, in this order:
+The stage runs the checks of the table below, then [reuse and resume](#reuse). When a check
+fails, the tool MUST serve the entry as [cache](#cache) left it, start no task, and add the notice
+`Reformat skipped: <reason>.`, with the first reason that applies, in this order:
 
-| Case                                                  | `<reason>`                                                     |
-| ----------------------------------------------------- | -------------------------------------------------------------- |
-| The call serves the stale copy after a timeout        | `the fetch timed out`                                          |
-| `web.reformatModel` absent                            | `no reformat model is configured (web.reformatModel)`          |
-| Parsing or resolution fails                           | `reformat model <string> cannot be resolved: <error message>`  |
-| `hasConfiguredAuth` is false for the model            | `reformat model <string> has no configured auth`               |
-| The extraction is empty                               | `the page has no text`                                         |
-| The stage passes the deadline                         | `timed out in reformat after <seconds> s`                      |
-| The task's first write ([task](#reformat-task)) fails | `cannot write the cache entry <absolute entry path>: <reason>` |
+| Case                                           | `<reason>`                                                    |
+| ---------------------------------------------- | ------------------------------------------------------------- |
+| The call serves the stale copy after a timeout | `the fetch timed out`                                         |
+| `web.reformatModel` absent                     | `no reformat model is configured (web.reformatModel)`         |
+| Parsing or resolution fails                    | `reformat model <string> cannot be resolved: <error message>` |
+| `hasConfiguredAuth` is false for the model     | `reformat model <string> has no configured auth`              |
+| The extraction is empty                        | `the page has no text`                                        |
+| The stage passes the deadline                  | `timed out in reformat after <seconds> s`                     |
 
-In the first case the stage does not run. In the last two no task starts: a task exists once its
-first write is done.
+In the first case the stage does not run.
 
 ### 7.2 Reuse and resume {#reuse}
 
+A reformat task is a task of pi-dent's extension task API (pi-dent-agent
+`specs/extension-task-api.md`) when pi-dent answers on the event bus, else it runs in this
+process with no task row. The subset of that API this spec relies on: a request is an object
+emitted on the channel `pi-dent:extension-task:v1`, and pi-dent sets its `result` field before
+`emit` returns.
+
+| Request `action` | Other fields                                     | `result`                                                 |
+| ---------------- | ------------------------------------------------ | -------------------------------------------------------- |
+| `probe`          | none                                             | `{ ok: true, api: 1 }`                                   |
+| `find`           | `extension`, `key`                               | `{ ok: true, live }`                                     |
+| `register`       | `extension`, `label`, `key`, `toolCallId`, `run` | `{ ok: true, taskId, joined }` or `{ ok: false, error }` |
+
+A `register` request whose `extension` and `key` equal those of a live job joins it: `run` is not
+called, and `taskId` names a task row of that job in the caller's session. Otherwise pi-dent calls
+`run` once, after `emit` returned, with a controller: `taskId`, `signal` (aborted when the task is
+killed or its session ends), `progress` (takes `line`, a text, and `counts`, an object of numbers)
+and `modelRegistry`. The value `run` resolves to, `{ status, result }` with `status` `completed`,
+`failed` or `cancelled` and `result` a text, settles the task; `Task` `read` and `wait` return
+that text. A job that has not settled 1000 ms after its signal aborted is settled by pi-dent.
+
+The tool MUST use `extension` `pi-dent-web-fetch`, as `key` the absolute path of the entry
+directory, as `label` `Reformat <canonical URL> (<reformat model string>)`, and as `toolCallId`
+the call's.
+
+A call that passed the checks of [request and model](#reformat-model) emits a `probe`, at each
+call. No `result` means standalone: the task runs in this process with no task row. A `result`
+other than `{ ok: true, api: 1 }` is the tool error
+`WebFetch: cannot register the reformat task: unexpected probe answer`.
+
 A `reformat` whose `state` is `running` is orphaned when its `updatedAt` is more than 90 s
-(`orphan`) old and its task does not run in this extension instance; wherever this spec reads a
-state, an orphaned one counts as `interrupted`.
+(`orphan`) old and no live job has the entry's key (`find`; standalone: no task of this extension
+instance runs for the entry); wherever this spec reads a state, an orphaned one counts as
+`interrupted`.
 
-Within one extension instance at most one task runs per entry. A call that requests the reformat
-and passed the checks of [request and model](#reformat-model) compares the entry's `reformat`
-with the reformat model string and `extractedSha256`. It chooses the case in one turn of the entry
-([writing](#writing)), which lasts through the task's first write, and a task of this instance that runs
-for the entry counts as case 1. The first case that holds applies:
+The call then reads the entry's `reformat` and acts in one turn of the entry
+([writing](#writing)), by the first case that holds:
 
-1. `state` is `running`: no task starts; the call serves the entry, and the running task goes on.
-   When that task's `model` is not the call's reformat model string, the call adds the notice
-   `Reformat by <the task's model> already running; <the call's reformat model string> not started.`
-2. Same `model` and `sourceSha256`, `state` `done`, and no part with result `model error` or
-   `timed out`: the entry is reused, with no task and no completion.
-3. Otherwise a task starts ([task](#reformat-task)). It sends only the chunks that have no valid
-   chunk file, so an interrupted task is resumed, and a retry sends only the chunks lost to
-   `model error` or `timed out`. An entry reformatted by an older version has no chunk file, so
-   every chunk is sent. A check failure is final for that model, that extraction and that chunk.
+1. Same `model` as the reformat model string, `sourceSha256` equal to `extractedSha256`, `state`
+   `done`, and no part with result `model error` or `timed out`: the entry is reused, with no
+   task and no completion.
+2. `state` is `running`, not orphaned, and no live job has the entry's key: another process
+   reformats the entry. No task starts, and the call adds the notice
+   `Reformat by <the entry's reformat.model> is running in another process; not started.`
+3. Otherwise the call emits `register`, or standalone starts the task in this process unless a
+   task of this extension instance already runs for the entry, which it then joins. `{ ok: false,
+   error }` is the tool error `WebFetch: cannot register the reformat task: <error>`; no task
+   runs in this process instead. A call that joined while the entry's `reformat` is `running`
+   with another `model` adds the notice
+   `Reformat by <the entry's reformat.model> already running; <the call's reformat model string> not started.`
 
-The reformat uses no network access other than the completions. A call that does not request the
-reformat starts no task and serves the entry as stored.
+The call does not wait for the task: it returns the entry with the `Reformat:` line of
+[text](#result-text). At most one task runs per entry key within one job table of pi-dent, and
+standalone within one extension instance.
+
+A task sends only the chunks that have no valid chunk file ([task](#reformat-task)), so an
+interrupted task is resumed, and a retry sends only the chunks lost to `model error` or
+`timed out`. An entry reformatted by an older version has no chunk file, so every chunk is sent. A
+check failure is final for that model, that extraction and that chunk.
+
+The reformat uses no network access other than the completions. A call with `action` `fetch`
+starts no task and serves the entry as stored.
 
 ### 7.3 Chunks {#chunks}
 
@@ -896,15 +933,17 @@ budget is a chunk of its own, sent to no model and kept with reason `too long`.
 
 A task starts its chunks in order. At most 4 completions run at a time per extension instance,
 over all its tasks; a chunk waiting for a place is `pending`, and places go to the task that
-started first. At most 32 chunks of a task are sent;
-every later chunk is kept with reason `chunk limit`. The reformatted `content.md` is every chunk,
+started first. No limit caps the chunks of a task: its budget bounds it
+([task](#reformat-task)). The reformatted `content.md` is every chunk,
 reformatted or kept, in order, joined by an empty line, with one line feed at the end.
 
 ### 7.4 Completion {#completion}
 
-Each chunk is one tool-free completion through `modelRegistry.streamSimple`, with the system prompt
+For each chunk the task looks its model up anew, by `find` with the kept `provider` and `id` in
+its model registry ([task](#reformat-task)), and runs one tool-free completion through that
+registry's `streamSimple`, with the system prompt
 below, one user message holding the chunk, a token limit of the model's `maxTokens`, the reasoning
-level when it is set and not `off`, and an abort signal that fires when the task is stopped
+level when it is set and not `off`, and an abort signal that fires when the task ends
 ([task](#reformat-task)) or 60 s (`chunk`) after that completion started. The output is the text parts of the final message, joined in order. The
 system prompt is exactly:
 
@@ -976,27 +1015,34 @@ output that drops a separator, or splits a cell back into a list, fails the text
 A chunk that does not pass, or whose completion fails, is kept as it was in the extraction, with
 the first reason that applies, in this order:
 
-| Reason          | Case                                                          |
-| --------------- | ------------------------------------------------------------- |
-| `too long`      | [chunks](#chunks)                                             |
-| `chunk limit`   | [chunks](#chunks)                                             |
-| `timed out`     | The `chunk` limit of [completion](#completion) passed         |
-| `model error`   | `streamSimple` threw, or its stop reason is an error or abort |
-| `truncated`     | Its stop reason is the token limit                            |
-| `empty output`  | The processed output is empty                                 |
-| `code changed`  | The code check fails                                          |
-| `links changed` | The URL lists differ                                          |
-| `text changed`  | The texts differ                                              |
+| Reason          | Case                                                                                                               |
+| --------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `too long`      | [chunks](#chunks)                                                                                                  |
+| `timed out`     | The `chunk` limit of [completion](#completion) passed                                                              |
+| `model error`   | `find` gave no model, `streamSimple` threw (a failed credential included), or its stop reason is an error or abort |
+| `truncated`     | Its stop reason is the token limit                                                                                 |
+| `empty output`  | The processed output is empty                                                                                      |
+| `code changed`  | The code check fails                                                                                               |
+| `links changed` | The URL lists differ                                                                                               |
+| `text changed`  | The texts differ                                                                                                   |
+
+A part with the result `chunk limit`, written by an older version that capped the chunks sent, is
+read like `timed out`: its chunk is sent again.
 
 ### 7.7 Task {#reformat-task}
 
-A reformat task reformats one entry's extraction with one model. The call that starts it does not
-wait for it: in its `reformat` stage the call splits the extraction ([chunks](#chunks)) and makes
-the task's first write, `meta.json` with `reformat` in `state` `running`; the task then starts its
-completions ([completion](#completion)). In that first write a chunk kept as `too long` or
-`chunk limit` has that result, a chunk with a valid chunk file has the file's result, and every
-other chunk is `pending`. When that leaves no chunk `pending`, the call makes the write of step 3
-below instead, in the same stage: it returns the state `done`, and nothing is announced.
+A reformat task reformats one entry's extraction with one model. It starts when `run` is called
+([reuse and resume](#reuse)), with the controller as its signal, progress and model registry;
+standalone it starts before the call returns, with a signal the extension aborts at
+`session_shutdown`, no progress, and the `modelRegistry` of the call.
+
+The task's budget is the `timeout` of the call that created it, in seconds, 900 s (`budget`) when
+absent, counted from its start. A call that joins a task does not change its budget.
+
+At its start the task reads the entry, splits the extraction ([chunks](#chunks)) and makes its
+first write, `meta.json` with `reformat` in `state` `running` and `report` null. In that write a
+chunk kept as `too long` has that result, a chunk with a valid chunk file has the file's result,
+and every other chunk is `pending`. It then starts its completions ([completion](#completion)).
 
 A chunk settles when it is reformatted or kept ([kept chunks](#kept-chunks)). The chunk file
 `reformat/<n>.json`, `<n>` being the chunk's 0-based index in decimal, is a JSON object:
@@ -1011,9 +1057,8 @@ A chunk settles when it is reformatted or kept ([kept chunks](#kept-chunks)). Th
 
 A chunk file is valid for a task when it parses with these types, its `model` and `sourceSha256`
 equal the task's, and its `chunkSha256` is that of the task's chunk `<n>`. Any other is not used,
-and is overwritten when its chunk settles with a file. When a file does not parse with these
-types, the starting call adds the notice `Unreadable reformat chunk files ignored: <count>.` A
-chunk settled as `timed out` or `model error` gets no file.
+and is overwritten when its chunk settles with a file. A chunk settled as `timed out` or
+`model error` gets no file.
 
 The task writes, each file per [writing](#writing):
 
@@ -1023,72 +1068,67 @@ The task writes, each file per [writing](#writing):
 2. At least every 30 s (`heartbeat`) while it runs: `meta.json` with a new `updatedAt`.
 3. When no chunk is `pending`: `extracted.md` and `content.md` ([chunks](#chunks)), each
    reformatted chunk's text taken from its chunk file, then `meta.json` with `state` `done`,
-   `finishedAt`, the new `contentSha256`, and `contentModel` set to the task's model when
-   `content.md` differs from the extraction, else to null. The task has then ended.
+   `finishedAt`, `report`, the new `contentSha256`, and `contentModel` set to the task's model
+   when `content.md` differs from the extraction, else to null.
 
 Before step 3 a task writes neither `content.md` nor `extracted.md`, and leaves `contentModel` as
 it is: `content.md` stays the extraction, or the output of the earlier task `contentModel` names,
 so a reader never sees a partly assembled file. A fetch that sets `reformat` to null
 ([writing](#writing)) sets `contentModel` to null.
 
-A task ends early, its completions aborted and their chunks left `pending`, in these cases:
+Each `meta.json` write of a task first reads the entry's `reformat`. When it is null, or its
+`model`, `sourceSha256` or `startedAt` is not the task's, the entry was replaced: the task writes
+nothing more.
 
-| Case                                                                     | State left                                                                                               | Announced ([following a task](#reformat-progress))                      |
-| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| The host fires `session_shutdown`                                        | `interrupted`, with `finishedAt`, written before the extension's handler returns                         | no                                                                      |
-| A fetch replaces the entry with another extraction ([writing](#writing)) | `reformat` null, as that fetch wrote it; the task writes nothing more                                    | `stopped: the entry was replaced by a newer fetch`                      |
-| A write of the task fails                                                | The task then writes `meta.json` with `interrupted`; when that write fails too, `running` until orphaned | `stopped: cannot write the cache entry <absolute entry path>: <reason>` |
-| The process dies                                                         | `running` until orphaned ([reuse and resume](#reuse))                                                    | no                                                                      |
+The task ends in one of these ways ([progress and settlement](#reformat-progress)). In all but
+the first it aborts its completions, whose chunks stay `pending`, and the chunk files written
+stay, so a later call with `action` `reformat` resumes from them:
 
-In each case the chunk files written stay, so a later call with `reformat` `true` resumes from
-them ([reuse and resume](#reuse)). The extension MUST handle `session_shutdown` for every task of
-its instance.
+| Case                                   | Last write                                                              | Settled as  |
+| -------------------------------------- | ----------------------------------------------------------------------- | ----------- |
+| No chunk is `pending`                  | Step 3                                                                  | `completed` |
+| The budget is reached                  | `meta.json` with `interrupted`, `finishedAt` and `report`               | `completed` |
+| The signal aborts                      | The same, done within 1000 ms of the abort                              | `cancelled` |
+| The entry was replaced                 | None                                                                    | `cancelled` |
+| A write fails, or anything else throws | The same as for the budget; when it fails too, `running` until orphaned | `failed`    |
+| The process dies                       | None: `running` until orphaned ([reuse and resume](#reuse))             | not settled |
 
-Two failures have no other outlet and are reports. The extension MUST send a report through
-`notify` at level `warning`, as `pi-dent-web-fetch: <report>`, when the call that started the task
-had a UI:
+### 7.8 Progress and settlement {#reformat-progress}
 
-| Failure                                                       | `<report>`                                                              |
-| ------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `sendMessage` throws ([following a task](#reformat-progress)) | `reformat of <canonical URL> ended, but announcing it failed: <reason>` |
-| The `interrupted` write at `session_shutdown` fails           | `cannot record the interrupted reformat of <canonical URL>: <reason>`   |
+At its start and each time a chunk settles, the task MUST call `progress` with `counts` holding,
+in this order, `total` (the chunk count), `reformatted`, `pending`, and one key per reason of
+[kept chunks](#kept-chunks) with a count of 1 or more, in that table's order. Each call but the
+first also carries the `line` `chunk <n> of <total>: <result>`, `<n>` being the chunk's 1-based
+number and `<result>` `reformatted` or its reason.
 
-The first is also a notice, `Reformat task: <report>.`, of the next call of this instance for the
-URL, once. After the second the state stays `running` until orphaned.
+The task settles with a `result` text whose first line is, by the case of [task](#reformat-task):
 
-### 7.8 Following a task {#reformat-progress}
+| Case                   | First line                                                                                                                                |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| No chunk is `pending`  | `Reformat of <canonical URL> finished: <reformat state>. Read <absolute path of content.md>.`                                             |
+| The budget is reached  | `Reformat of <canonical URL> stopped at its time limit of <seconds> s: <stand>. Call WebFetch with action "reformat" again to continue.`  |
+| The signal aborts      | `Reformat of <canonical URL> cancelled (<message of the abort reason>): <stand>. Call WebFetch with action "reformat" again to continue.` |
+| The entry was replaced | `Reformat of <canonical URL> stopped: the entry was replaced by a newer fetch.`                                                           |
+| A failure              | `Reformat of <canonical URL> failed: <reason>. <stand>.`                                                                                  |
 
-A task's handle is its entry: `meta.json` holds its state, counts and times
-([entry layout](#entry-layout)) for any reader, and every call for the URL reports them in its
-`Reformat:` line ([text](#result-text)) and `details.reformat`. A call that returns while the
-state is `running` adds the notice
-`Reformat runs in the background; call WebFetch again with this URL and wait to follow it, or read <display path of meta.json>.`
-A call that returns the state `interrupted` adds the notice
-`Reformat was interrupted; call WebFetch again with reformat: true to resume it.`
+`<reformat state>` is that of state `done` ([text](#result-text)); `<stand>` is
+`<settled> of <chunks> chunks settled, <pending> pending`; `<seconds>` is the budget in seconds;
+`<reason>` is `cannot write the cache entry <absolute entry path>: <reason>` for a failed write,
+else the error's message. Each of these follows as a line of its own, in this order, when it
+applies:
 
-With `wait` above 0, a call that would return while the state is `running` waits instead until the
-state is no longer `running`, `wait` seconds have passed since the waiting began, or its abort
-signal fires. It then reads the entry again, a `cache` stage
-([deadline, cancellation and size cap](#timeout-and-cap)), and serves it as it is then. The wait
-ends within 1000 ms of the first of these. After `wait` seconds the call adds, before the notice
-above, the notice `Reformat still running after <wait> s.`; on the abort signal it ends with the
-tool error `WebFetch: cancelled`, and the task goes on. While it waits, each change of the settled
-count is a progress update ([progress](#progress)).
+- `Unreadable reformat chunk files ignored: <count>.`, when chunk files did not parse with the
+  types of [task](#reformat-task) at the task's start;
+- `Cannot record the interrupted state in <absolute path of meta.json>: <reason>.`, when the
+  last write failed.
 
-When a task ends `done`, or early with an announcement ([task](#reformat-task)), the extension
-MUST send one custom message through `sendMessage`, with `customType` `web-fetch-reformat`,
-`display` `true`, the options `deliverAs: "steer"` and `triggerTurn: true`, `details` holding
-`url` (the canonical URL), `path` and `absolutePath` (of `content.md`) and `reformat` (the
-entry's), and as `content` the text
-`WebFetch: reformat of <canonical URL> finished: <reformat state>. Read <display path of content.md>.`
-or `WebFetch: reformat of <canonical URL> <stopped text>.`, display paths being relative to the
-cwd of the call that started the task. The message is not sent when a call of this instance that
-waited for the task returns a result showing that final state; a call whose wait ended by its
-abort signal or after `wait` seconds, or that fails, does not hold the message back.
+`report` in `meta.json` ([entry layout](#entry-layout)) is this text, written by the task's last
+write; standalone it is the only place the text goes.
 
-> Note (non-normative): the host has no background-task registry for extensions, so the entry is
-> the handle, and `sendMessage` is the one way to tell an agent that did not wait. `steer` with
-> `triggerTurn` reaches a working agent before its next model call and wakes an idle one.
+A call for the URL, with either `action`, shows the entry's state in its `Reformat:` line
+([text](#result-text)) and `details.reformat`. A call that returns the state `interrupted` and
+starts no task adds the notice
+`Reformat was interrupted; call WebFetch with action "reformat" to resume it.`
 
 ## 8. Configuration {#configuration}
 
@@ -1109,7 +1149,7 @@ diagnostic from this extension. A `web` value that is not an object, and a `web.
 ignored. `web.reformat`, a key of earlier versions that turned the reformat on or off for every
 call, is no longer read: with any value it MUST produce its own diagnostic and be ignored, and it
 is not listed among the unknown keys. The diagnostics are `<file>: web must be an object`,
-`<file>: web.reformat is no longer read; the reformat runs only when a call passes reformat: true`,
+`<file>: web.reformat is no longer read; the reformat runs only when a call passes action: "reformat"`,
 `<file>: web.reformatModel must be a non-empty string`, `<file>: web.cache must be a non-empty
 string` and `<file>: web has unknown keys <keys>`, `<keys>` being the unknown keys in ascending
 order joined by `, `, and `<file>` the owning layer's file (pi-dent-agent `specs/config-file.md`,
@@ -1152,7 +1192,11 @@ file:` and `File type:` lines are present only when the entry stores a file ([st
 the display path ([location](#cache-location)), so it is absolute when the file is outside cwd. The `Extraction:` line is present
 only when the entry's `plainText` is `true`.
 
-`<status>` is `fetched`, `cached`, `revalidated` or `stale`. `<reformat state>` is, by the entry's
+`<status>` is `fetched`, `cached`, `revalidated` or `stale`. For a call that started or joined a
+task ([reuse and resume](#reuse)), `<reformat state>` is `<the call's reformat model string>: `
+followed by `task <taskId> started`, by `task <taskId> joined`, or, standalone, by
+`running in this process without a task row; its state is in <display path of meta.json>`. For
+every other call it is, by the entry's
 `reformat` when the call returns, an orphaned task counting as `interrupted` ([reuse and resume](#reuse)),
 and `<settled>` being `chunks` minus `pending`. When `contentModel` is not null and differs from
 `reformat.model`, the state is followed by `; content.md holds the output of <contentModel>`:
@@ -1166,7 +1210,7 @@ and `<settled>` being `chunks` minus `pending`. When `contentModel` is not null 
 
 `<timings>` is, for each stage of [deadline, cancellation and size cap](#timeout-and-cap) that ran,
 `reformat` included, in that section's order, `<stage> <ms> ms`, the stage's time in whole milliseconds, summed over
-its runs; then `wait <ms> ms` when the call waited ([following a task](#reformat-progress)); then
+its runs; then
 `total <ms> ms`, the time since `execute` was called; all joined by `, `. The preview is the first 4000 characters of `content.md`,
 shortened by one when the cut would split a surrogate pair; the last line is present only when
 characters remain, `<remaining>` being the length minus the preview's length. A notice is a
@@ -1179,7 +1223,7 @@ sentence the tool adds to state a fallback or a recovered problem.
 [location](#cache-location)), `absolutePath`, `cacheDir` (the absolute cache directory),
 `url`, `canonicalUrl`, `finalUrl`, `title` (string or null), `fetchedAt`, `length` (number),
 `previewLength` (number), `reformat` (the entry's `reformat`, [entry layout](#entry-layout)), `metaPath` (the display path of
-`meta.json`), `plainText` and `contentModel` (the entry's), `timings` (an object with one number of milliseconds per name of the `Timings:`
+`meta.json`), `plainText` and `contentModel` (the entry's), `task` (null, or for a call that started or joined a task an object with `taskId`, a string, null standalone, and `joined`, a boolean), `timings` (an object with one number of milliseconds per name of the `Timings:`
 line), `notices` (array of
 the notice strings) and `file`, null when the entry stores no file, else an object with `path` and
 `absolutePath` (the stored file's display and absolute paths), `contentType` (the value as
@@ -1193,14 +1237,11 @@ result's text.
 
 ### 9.4 Progress {#progress}
 
-When the update callback is present, the tool MUST call it:
-
-- each time a stage of [deadline, cancellation and size cap](#timeout-and-cap) starts, with the
-  text `WebFetch: <stage>` and `details` `{ "stage": <stage>, "elapsedMs": <ms> }`, `<ms>` being
-  the whole milliseconds since `execute` was called;
-- while a call waits ([following a task](#reformat-progress)), when the waiting begins and at each
-  change of the settled count, with the text `WebFetch: reformat <settled> of <chunks> chunks` and
-  `details` `{ "stage": "wait", "elapsedMs": <ms> }`.
+When the update callback is present, the tool MUST call it each time a stage of
+[deadline, cancellation and size cap](#timeout-and-cap) starts, with the text `WebFetch: <stage>`
+and `details` `{ "stage": <stage>, "elapsedMs": <ms> }`, `<ms>` being the whole milliseconds since
+`execute` was called. A reformat task reports its progress to its task row instead
+([progress and settlement](#reformat-progress)).
 
 ## 10. Tests {#tests}
 
@@ -1251,7 +1292,7 @@ Tests MUST cover an empty section removed (a heading followed only by the next h
 heading kept because its subsection holds content, and a table cell holding a list and one holding
 a nested table.
 
-Reformat tests MUST use a stubbed `modelRegistry` and wait for the task to settle. They cover at least: no completion with only `web.reformatModel` set; the diagnostic for `web.reformat`; a valid reformat accepted;
+Reformat tests MUST use a stubbed `modelRegistry` and wait for the task to settle. They cover at least: no completion for `action` `fetch` with `web.reformatModel` set; the diagnostic for `web.reformat`; a valid reformat accepted;
 added, dropped and reworded text, each rejected with `text changed`; a changed URL rejected with
 `links changed`; a changed line inside a code block rejected with `code changed`; a valid new
 fence accepted; a new fence that changes its inner text, and a removed fence, each rejected with
@@ -1273,10 +1314,10 @@ under 5 s each, and cover:
 - the deadline invariant: for each stage of [deadline, cancellation and size cap](#timeout-and-cap), a call with `stall` set to it
   settles within `deadline` plus 1000 ms: for `extract` with no entry, with the fallback and its
   notice; for `reformat`, with the entry and the `Reformat skipped` notice of a timeout, and no
-  task; for `cache` and `write`, and for the others when no entry exists, with the timeout error
+  task, whatever the `timeout` parameter; for `cache` and `write`, and for the others when no entry exists, with the timeout error
   naming that stage; else with status `stale` and the `Refetch failed` notice;
-- a call whose fetch timed out and that serves the stale copy, with `reformat` `true`: no task and
-  the skip notice;
+- a call with `action` `reformat` whose fetch timed out and that serves the stale copy: no task
+  and the skip notice;
 - a gzip-encoded body whose server sends its headers and first bytes and then nothing, ended at
   the `idle` bound with the error naming `body`, and ended within 1000 ms by the abort signal;
 - a resolution, a hop that sends no headers, and an unencoded body that stalls, each ended at its
@@ -1297,37 +1338,50 @@ deadline, failing with the timeout error naming `extract`; the same page ended w
 the abort signal; a timer of the test firing on time while an extraction runs; a Markdown body
 with embedded HTML extracted to the same text as before; and a failing worker's tool error.
 
-Reformat task tests MUST cover:
+Reformat task tests MUST pass a fake event bus as `events` that answers `probe`, `find` and
+`register` as [reuse and resume](#reuse) describes, calls `run` with a controller, and records
+progress and the settled value; they set `limits` so that each runs in under 5 s. They MUST cover:
 
-- a model that never answers: the call returns the extraction within `deadline`, with state
-  `running`, and the task ends `done` with every sent chunk `timed out`, within the `chunk` limit
-  times the number of chunks sent, divided by 4 and rounded up, plus 1000 ms;
-- at most 4 completions running at once, over 9 chunks of one task and over two tasks;
-- progress: after each settled chunk, its chunk file exists and `meta.json` shows the new counts
-  and `progressAt`, a `timed out` chunk included, while `content.md` is still the extraction; then
-  `done`, the assembled `content.md` and one announcement with its exact text;
-- `wait`: a call that returns the settled state with no announcement, its progress updates, one
-  that returns after `wait` seconds with the still-running notice, and one aborted while waiting,
-  after which the announcement is sent; a waiting call that outlasts `deadline`;
-- two calls at once for one URL, both with `reformat` `true`: one task, each chunk sent once, one
-  announcement;
-- a task with nothing pending, every chunk having a valid file: `done` when the call returns, no
-  completion and no announcement;
+- start: a call with `action` `reformat` returns the entry with `task <taskId> started` and
+  `details.task` before any chunk settles; the `register` request's `extension`, `label`, `key`
+  and `toolCallId`; the task then settles `completed` with its exact first line, `state` `done`,
+  `report` and the assembled `content.md`;
+- progress: after each settled chunk, its chunk file exists, `meta.json` shows the new counts and
+  `progressAt`, a `timed out` chunk included, `content.md` is still the extraction, and
+  `progress` got the counts and the line;
+- join: two calls at once for one URL, and a call while the task runs, give one `run`, each
+  chunk sent once, and the same task ID with `joined`; the notice of a joining call with
+  another model;
+- reuse: a call for a `done` entry of the same model emits no `register`; a call with `action`
+  `fetch` emits nothing and shows the state;
+- budget: a model slower than the budget settles the task `completed` with the time-limit line,
+  `state` `interrupted` and the settled chunk files; a second call then sends only the chunks
+  without a file and ends `done`;
+- kill: an aborted signal with chunks in flight stops the completions, leaves `interrupted`
+  within 1000 ms and settles `cancelled` with the abort reason; a second call resumes;
+- standalone: with no `events`, and with a bus that leaves `probe` unanswered, the task runs
+  with the call's `modelRegistry`, the result has the standalone `Reformat:` line, `meta.json`
+  ends `done` with `report`, and `session_shutdown` with chunks in flight leaves `interrupted`;
+- `register` answered `{ ok: false, error }`: the tool error with that text, no completion and no
+  `reformat` written; an unexpected `probe` answer: its tool error;
+- model: each completion looks the model up by `find` in the controller's registry, not the
+  call's; a `find` that gives none, and a `streamSimple` that throws, each make that chunk
+  `model error`, and a retry sends only those chunks;
+- at most 4 completions running at once, over 9 chunks of one task and over two tasks; more than
+  32 chunks all sent;
+- a model that never answers: every chunk `timed out` at the `chunk` limit;
 - chunk files: one whose `chunkSha256` differs from its chunk's is not used and its chunk is sent
-  again; one that does not parse gives the notice;
-- the notice of a call that requests another model while a task runs; `contentModel` and the
-  `Reformat:` line while a task of a second model runs over a first model's output, and after it
-  ends;
-- reports: a `sendMessage` that throws, and a failing `interrupted` write at `session_shutdown`,
-  each reported through `notify`, the first also as a notice of the next call;
-- interruption: `session_shutdown` with chunks in flight leaves `interrupted` and the settled
-  chunk files; a new tool instance then sends only the chunks without a file; the same for an
-  orphaned `running` entry whose `updatedAt` is older than `orphan`;
-- a retry that sends only the chunks lost to `model error` or `timed out`;
-- concurrency: while a task runs, a second call for the same URL is served from the cache with
-  state `running` and no second task, with and without `reformat`; a `refresh` whose extraction
-  is unchanged keeps the task; one whose extraction changed stops it and leaves `reformat` null
-  and no chunk file.
+  again; one that does not parse gives its line in the result text; a task with every chunk
+  having a valid file settles `completed` with no completion;
+- `contentModel` and the `Reformat:` line while a task of a second model runs over a first
+  model's output, and after it ends;
+- failures: a failing chunk-file write settles `failed` with its first line and leaves
+  `interrupted`; a failing last write adds its line;
+- other processes: an entry `running` with a recent `updatedAt` and no live job gives the
+  another-process notice and no `register`; one older than `orphan` is resumed;
+- refetch: a `refresh` whose extraction is unchanged keeps the task; one whose extraction changed
+  leaves `reformat` null and no chunk file, and the task settles `cancelled` with the replaced
+  line.
 
 A manifest test MUST stage `package.json`, `index.ts` and `lib/` into a temporary folder whose
 `node_modules` holds symlinks to the packages of `dependencies` only, load the staged entry
@@ -1348,6 +1402,9 @@ package declared in `dependencies` or `peerDependencies`.
 - [CommonMark] CommonMark Spec, version 0.31.2: Sections 6.1 (code spans) and 6.6 (raw HTML).
 - [pi-dent model-string] pi-dent-agent `specs/model-string.md`: Sections 1 to 4, the model string
   grammar, model classes, resolution, `fallback` and thinking precedence.
+- [pi-dent extension task API] pi-dent-agent `specs/extension-task-api.md`: the channel, the
+  `probe`, `find` and `register` requests, joining, the controller, progress, settlement and
+  cancellation.
 
 ## 12. Specification gaps {#specification-gaps}
 
@@ -1362,14 +1419,21 @@ package declared in `dependencies` or `peerDependencies`.
   the processes can overwrite each other's `meta.json`, and both can take over one orphaned task.
 - A cut write over an entry of an older version that holds `extracted.md` is not detected, because
   its `meta.json` has no `contentSha256`.
-- A call cannot cancel a reformat task.
-- A task uses the `modelRegistry`, the `hasUI` flag and the `notify` API of the call that started
-  it after that call returned; the host states no lifetime for them.
-- A report of [task](#reformat-task) reaches nobody when the session has no UI and no later call
-  of the instance asks for the URL; `meta.json` still shows the task's state.
+- A task is shared within one job table of pi-dent only: another process, or a standalone
+  instance, sharing the cache directory is kept off a running task only by the `orphan` rule,
+  cannot join it, and after `orphan` can start a second one beside a task that stalled.
+- The limit of 4 completions is per extension instance; child sessions load instances of their
+  own, so a session tree can run more.
+- A joining call learns the running task's model from `meta.json`; before that task's first write
+  a call with another model joins without the notice.
+- Standalone, a task cannot be cancelled before the session ends, its result text goes to `report`
+  only and is lost when the last write fails, and it uses the call's `modelRegistry` after that
+  call returned, for which the host states no lifetime.
 - The host's documentation does not say that it awaits `session_shutdown` handlers, or for how
-  long; its version 1.5.2 awaits them. Under a host that does not, the `interrupted` write can be
-  lost, and the task counts as orphaned instead.
+  long; its version 1.5.2 awaits them. Under a host that does not, a standalone task's
+  `interrupted` write can be lost, and the task counts as orphaned instead.
+- A task whose last write outlasts the 1000 ms after its signal aborted is settled by pi-dent
+  with pi-dent's text, not this spec's.
 - A stage that ignores its signal can go on after the watchdog settled the call, and a rename in
   flight when a write is cut can still land; the system resolver cannot be cancelled.
 - Text hidden by a foreground colour equal to the background colour is kept.

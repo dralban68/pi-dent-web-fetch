@@ -18,7 +18,8 @@ cannot steer the agent into the local network.
 ## How it works
 
 - **Input:** `url` (http or https), and optionally `refresh`, `maxAgeHours` (default 24),
-  `reformat`, `wait`, `cache` and `timeout` (seconds, default 300).
+  `action` (`fetch`, the default, or `reformat`), `cache` and `timeout` (seconds; default 300,
+  or 900 for `reformat`).
 - **HTML** goes through the sanitizer, then Readability and conversion to Markdown. Markdown and
   plain text keep their text; their embedded HTML is sanitized.
 - **JSON, CSV and XML** are kept as cleaned text, their structure intact.
@@ -31,16 +32,17 @@ cannot steer the agent into the local network.
   `stale`.
 - **Reformat (optional, off by default):** a second model fixes the Markdown's structure; a chunk
   is accepted only when a check proves its text, code and links unchanged. It runs only when a
-  call passes `"reformat": true`; `web.reformatModel` just names the model. The call returns the
-  extracted page at once and the reformat goes on as a background task, 4 chunks at a time, each
-  finished chunk saved, so an interrupted task resumes on the next `"reformat": true`. `meta.json`
-  and the result's `Reformat:` line show its state; `"wait": <seconds>` waits for it, and a
-  message announces its end.
-- **Limits:** `timeout` seconds per call for fetch and extraction (default 300, no upper limit),
+  call passes `"action": "reformat"`; `web.reformatModel` just names the model. The call fetches
+  the page as usual, returns it at once with a task ID, and the reformat goes on as a background
+  task of pi-dent, 4 chunks at a time, each finished chunk saved. Follow, wait for or kill it with
+  pi-dent's `Task` tool. `timeout` is the task's time budget; a task that runs out of it, or is
+  killed, resumes on the next `"action": "reformat"`. Without pi-dent the reformat runs in the
+  same process with no task; `meta.json` and the `Reformat:` line of later calls show its state.
+- **Limits:** `timeout` seconds per fetch call for fetch and extraction (default 300, no upper limit),
   10 s without progress in a network step; a call that passes one fails with an error naming the stage, or
   serves the old copy as `stale`. A new page whose extraction takes too long is served as plain text
   without structure, and the result says so. 10 MiB for text bodies, 50 MiB for stored files; 100
-  PDF pages; 32 reformat chunks of 60 s each.
+  PDF pages; 60 s per reformat chunk.
 - **Visibility:** progress updates per stage; the result gives the stage timings and names every
   fallback and limit it hit.
 
