@@ -873,16 +873,16 @@ In the first case the stage does not run.
 ### 7.2 Reuse and resume {#reuse}
 
 A reformat task is a task of pi-dent's extension task API (pi-dent-agent
-`specs/extension-task-api.md`) when pi-dent answers on the event bus, else it runs in this
+`specs/extension-task-api.md`, as of its commit `6fc1d2a`) when pi-dent answers on the event bus, else it runs in this
 process with no task row. The subset of that API this spec relies on: a request is an object
 emitted on the channel `pi-dent:extension-task:v1`, and pi-dent sets its `result` field before
 `emit` returns.
 
-| Request `action` | Other fields                                     | `result`                                                 |
-| ---------------- | ------------------------------------------------ | -------------------------------------------------------- |
-| `probe`          | none                                             | `{ ok: true, api: 1 }`                                   |
-| `find`           | `extension`, `key`                               | `{ ok: true, live }`                                     |
-| `register`       | `extension`, `label`, `key`, `toolCallId`, `run` | `{ ok: true, taskId, joined }` or `{ ok: false, error }` |
+| Request `action` | Other fields                                     | `result`                                                           |
+| ---------------- | ------------------------------------------------ | ------------------------------------------------------------------ |
+| `probe`          | none                                             | `{ ok: true, api: 1 }`                                             |
+| `find`           | `extension`, `key`                               | `{ ok: true, live }`                                               |
+| `register`       | `extension`, `label`, `key`, `toolCallId`, `run` | `{ ok: true, taskId, joined, warning? }` or `{ ok: false, error }` |
 
 A `register` request whose `extension` and `key` equal those of a live job joins it: `run` is not
 called, and `taskId` names a task row of that job in the caller's session. Otherwise pi-dent calls
@@ -890,7 +890,10 @@ called, and `taskId` names a task row of that job in the caller's session. Other
 killed or its session ends), `progress` (takes `line`, a text, and `counts`, an object of numbers)
 and `modelRegistry`. The value `run` resolves to, `{ status, result }` with `status` `completed`,
 `failed` or `cancelled` and `result` a text, settles the task; `Task` `read` and `wait` return
-that text. A job that has not settled 1000 ms after its signal aborted is settled by pi-dent.
+that text. A job that has not settled 1000 ms after its signal aborted is settled by pi-dent. A
+job registered from a child session keeps that child's attempt waiting until the job settles.
+A `register` result carrying a `warning` adds the notice
+`Reformat task registered with a warning: <warning>`.
 
 The tool MUST use `extension` `pi-dent-web-fetch`, as `key` the absolute path of the entry
 directory, as `label` `Reformat <canonical URL> (<model>)`, and as `toolCallId` the call's.
