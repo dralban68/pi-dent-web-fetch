@@ -5,9 +5,9 @@ the conformance rule. This file holds only this repository's differences from it
 
 ## Specs
 
-| Spec           | Subject                                                                    |
-| -------------- | -------------------------------------------------------------------------- |
-| `web-fetch.md` | The `WebFetch` tool: fetching, guard, sanitizer, reformat, cache, settings |
+| Spec           | Subject                                                                                         |
+| -------------- | ----------------------------------------------------------------------------------------------- |
+| `web-fetch.md` | The `WebFetch` tool: fetching, guard, deadline, sanitizer, background reformat, cache, settings |
 
 ## Differences
 

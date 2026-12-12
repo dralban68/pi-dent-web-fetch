@@ -18,7 +18,7 @@ cannot steer the agent into the local network.
 ## How it works
 
 - **Input:** `url` (http or https), and optionally `refresh`, `maxAgeHours` (default 24),
-  `reformat` and `cache`.
+  `reformat`, `wait` and `cache`.
 - **HTML** goes through the sanitizer, then Readability and conversion to Markdown. Markdown and
   plain text keep their text; their embedded HTML is sanitized.
 - **JSON, CSV and XML** are kept as cleaned text, their structure intact.
@@ -26,14 +26,21 @@ cannot steer the agent into the local network.
   path, type and size, never its bytes. A **PDF** is saved too, and its text extracted, one
   `## Page n` section per page, without invisible, sub-1 pt or off-page text.
 - **Cache:** one folder per URL, `<host>/<slug>-<hash>/`, holding `content.md`, `meta.json`
-  and any stored file, plus `extracted.md`, the text before the reformat, when a reformat changed it. A fresh entry is served with no network access; an older one is
+  and any stored file, plus `extracted.md`, the text before the reformat, when a reformat changed it, and the reformat's chunk files. A fresh entry is served with no network access; an older one is
   revalidated with its `ETag` or `Last-Modified`; if a refetch fails, the old copy is served as
   `stale`.
-- **Reformat (optional):** a second model fixes the Markdown's structure; a chunk is accepted only
-  when a check proves its text, code and links unchanged. Setting `web.reformatModel` turns it on
-  for every fetch; `"reformat": false` (setting or parameter) turns it off.
-- **Limits:** 30 s to fetch, PDF extraction included; 10 MiB for text bodies, 50 MiB for stored
-  files; 100 PDF pages.
+- **Reformat (optional, off by default):** a second model fixes the Markdown's structure; a chunk
+  is accepted only when a check proves its text, code and links unchanged. It runs only when a
+  call passes `"reformat": true`; `web.reformatModel` just names the model. The call returns the
+  extracted page at once and the reformat goes on as a background task, 4 chunks at a time, each
+  finished chunk saved, so an interrupted task resumes on the next `"reformat": true`. `meta.json`
+  and the result's `Reformat:` line show its state; `"wait": <seconds>` waits for it, and a
+  message announces its end.
+- **Limits:** 30 s per call for fetch and extraction, 20 s of it for the fetch, 10 s without
+  progress in a network step; a call that passes one fails with the stage named, or serves the
+  stale copy. 10 MiB for text bodies, 50 MiB for stored files; 100 PDF pages; 32 reformat chunks of
+  60 s each.
+- **Visibility:** progress updates per stage, and stage timings and every notice in the result.
 
 The exact rules, every limit and the result format are in [web-fetch.md](specs/web-fetch.md).
 
