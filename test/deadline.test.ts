@@ -91,6 +91,46 @@ test("stale-copy: a refetch whose write passes the deadline fails and serves no 
   assert.ok(outcome.ms <= AT_DEADLINE.deadline + 1000, `settled after ${outcome.ms} ms`);
 });
 
+// specs/web-fetch.md#extraction-worker, specs/web-fetch.md#timeout-and-cap: the `extract` stage of the
+// deadline invariant stalls only its extraction, so a call with no entry serves the fallback.
+// The worker stops at 500 ms; the reserve leaves the fallback worker and the write room under load.
+const EXTRACT_LIMITS = { deadline: 2000, reserve: 1500, idle: 10_000 } as const;
+
+test("timeout-and-cap: a stalled extract stage with no entry settles by the deadline with the fallback", async (t) => {
+  const { cwd, url, resolve } = await setup(t);
+  const outcome = await settle(
+    call(cwd, { url }, { resolve, limits: EXTRACT_LIMITS, stall: "extract" }),
+  );
+  assert.ok(outcome.result !== undefined, outcome.error?.message ?? "no result");
+  assert.ok(outcome.ms <= EXTRACT_LIMITS.deadline + 1000, `settled after ${outcome.ms} ms`);
+  const { details } = outcome.result;
+  assert.equal(details.status, "fetched");
+  assert.equal(details.plainText, true);
+  assert.ok(
+    details.notices.some((notice) => /^Extraction timed out after \d+\.\d s; served /.test(notice)),
+    details.notices.join(" / "),
+  );
+});
+
+// specs/web-fetch.md#extraction-worker, specs/web-fetch.md#stale-copy: with an entry, the stopped worker
+// fails the call with the timeout naming `extract`, which serves the entry stale.
+test("timeout-and-cap: a stalled extract stage with an entry settles by the deadline with a stale copy", async (t) => {
+  const { cwd, url, resolve } = await setup(t);
+  const first = await call(cwd, { url }, { resolve });
+  const outcome = await settle(
+    call(cwd, { url, refresh: true }, { resolve, limits: EXTRACT_LIMITS, stall: "extract" }),
+  );
+  assert.ok(outcome.result !== undefined, outcome.error?.message ?? "no result");
+  assert.ok(outcome.ms <= EXTRACT_LIMITS.deadline + 1000, `settled after ${outcome.ms} ms`);
+  const { details } = outcome.result;
+  assert.equal(details.status, "stale");
+  assert.equal(details.fetchedAt, first.details.fetchedAt);
+  const notice = details.notices.at(-1) ?? "";
+  assert.match(notice, /^Refetch failed \(WebFetch: timed out in extract after \d+\.\d s: /);
+  assert.ok(notice.endsWith(`; serving the copy fetched at ${first.details.fetchedAt}.`));
+  assert.equal(await readFile(first.details.absolutePath, "utf8"), PAGE);
+});
+
 for (const stage of ["resolve", "request", "body"] as const) {
   test(`timeout-and-cap: a stalled ${stage} stage with no entry settles by the deadline with its timeout error`, async (t) => {
     const { cwd, url, resolve } = await setup(t);

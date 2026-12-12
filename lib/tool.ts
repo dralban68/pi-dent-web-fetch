@@ -33,10 +33,13 @@ import {
   WebFetchError,
   WebFetchTimeoutError,
   cancelledError,
+  errorMessage,
   type Stage,
   type TimeoutStage,
 } from "./errors.ts";
 import { extract } from "./extract.ts";
+import { extractInWorker, fallbackInWorker } from "./extract-worker.ts";
+import { timeoutNotice, type FallbackKind } from "./fallback.ts";
 import { fetchPage, systemResolver, type FetchResponse, type Resolver } from "./http.ts";
 import { chooseLocation, relativeUnder, type CacheLocation } from "./location.ts";
 import type { EventBus } from "./extension-task.ts";
@@ -141,6 +144,8 @@ export interface WebFetchDetails {
   readonly contentModel: string | null;
   /** The task the call started or joined (specs/web-fetch.md#details). */
   readonly task: { readonly taskId: string | null; readonly joined: boolean } | null;
+  /** Whether the extraction is the fallback (specs/web-fetch.md#details, specs/web-fetch.md#entry-layout). */
+  readonly plainText: boolean;
   readonly file: StoredFileDetails | null;
   /** Milliseconds per name of the `Timings:` line (specs/web-fetch.md#details). */
   readonly timings: Readonly<Record<string, number>>;
@@ -320,8 +325,10 @@ class CallClock {
     sources.push(idle.signal);
     const signal = AbortSignal.any(sources);
     try {
+      // specs/web-fetch.md#test-seam: for `extract`, the stalled work is the extraction in its
+      // worker, not the fallback, so `extractStage` emulates the stall itself.
       const pending =
-        this.stall === stage
+        this.stall === stage && stage !== "extract"
           ? new Promise<T>(() => {})
           : Promise.resolve().then(() => work(signal));
       return await this.watch(signal, pending, () => this.failure(stage));
@@ -446,6 +453,9 @@ function resultText(
     `URL: ${details.finalUrl}`,
     `Fetched at: ${details.fetchedAt}`,
     `Length: ${content.length} characters`,
+    ...(details.plainText
+      ? ["Extraction: fallback (the full extraction timed out; refresh to retry)"]
+      : []),
     `Reformat: ${state}`,
     `Timings: ${Object.entries(details.timings)
       .map(([name, ms]) => `${name} ${ms} ms`)
@@ -471,33 +481,102 @@ export interface ExtractInput {
   readonly body: Buffer;
   readonly contentType: string | null;
   readonly finalUrl: string;
+  /** Whether the call read an entry, which a stopped worker fails instead of serving a fallback. */
+  readonly hasEntry: boolean;
+  /** specs/web-fetch.md#test-seam: the extraction never ends, while its fallback still runs. */
+  readonly stall: boolean;
 }
 
-export interface ExtractOutput {
-  readonly markdown: string;
-  readonly title: string | null;
-  readonly notices: readonly string[];
-}
+/**
+ * What the `extract` stage gives back (specs/web-fetch.md#extraction-worker): the extraction, the
+ * fallback that stands in for a worker stopped at its bound, or the stop that fails the call.
+ */
+export type ExtractOutput =
+  | {
+      readonly outcome: "extracted";
+      readonly markdown: string;
+      readonly title: string | null;
+      readonly notices: readonly string[];
+    }
+  | {
+      readonly outcome: "fallback";
+      readonly kind: FallbackKind;
+      readonly markdown: string;
+      readonly notices: readonly string[];
+    }
+  | { readonly outcome: "stopped" };
 
 /**
  * The work of the `extract` stage for a text response (specs/web-fetch.md#timeout-and-cap,
  * specs/web-fetch.md#content), from character decoding to the extraction. `signal` fires at the
  * deadline and on the caller's abort; `workerMs` is the time left until `reserve` before the
- * deadline, the bound of the extraction worker (specs/web-fetch.md#extraction-worker). Today the
- * extraction runs in this thread and cannot be stopped, so both are unused here; the extraction
- * worker and its fallback replace the body of this function.
+ * deadline, the bound of the extraction worker (specs/web-fetch.md#extraction-worker). Neither
+ * decoding nor the extraction runs on this thread: the worker does both, and a new worker of its
+ * own runs the fallback under the signal of this stage.
  */
-export function extractStage(
+export async function extractStage(
   input: ExtractInput,
-  _signal: AbortSignal,
-  _workerMs: number,
+  signal: AbortSignal,
+  workerMs: number,
 ): Promise<ExtractOutput> {
-  const notices: string[] = [];
-  const decoded = decodeBody(input.body, input.contentType, input.kind);
-  if (decoded.notice !== undefined) notices.push(decoded.notice);
-  const result = extract(input.kind, decoded.text, input.finalUrl);
-  notices.push(...result.notices);
-  return Promise.resolve({ markdown: result.markdown, title: result.title, notices });
+  try {
+    return await extractedBy(input, signal, workerMs);
+  } catch (error) {
+    if (error instanceof WebFetchError) throw error;
+    // specs/web-fetch.md#extraction-worker: a worker that cannot start, throws or exits on its own
+    // fails the call with this tool error, which serves the stale copy of an entry.
+    throw new WebFetchError(
+      "fetch",
+      `WebFetch: extracting ${input.finalUrl} failed: ${errorMessage(error)}`,
+    );
+  }
+}
+
+async function extractedBy(
+  input: ExtractInput,
+  signal: AbortSignal,
+  workerMs: number,
+): Promise<ExtractOutput> {
+  if (input.kind !== "html" && input.kind !== "markdown" && input.kind !== "plain") {
+    // specs/web-fetch.md#extraction-worker: data text needs no worker.
+    const notices: string[] = [];
+    const decoded = decodeBody(input.body, input.contentType, input.kind);
+    if (decoded.notice !== undefined) notices.push(decoded.notice);
+    const result = extract(input.kind, decoded.text, input.finalUrl);
+    return {
+      outcome: "extracted",
+      markdown: result.markdown,
+      title: result.title,
+      notices: [...notices, ...result.notices],
+    };
+  }
+  const kind: FallbackKind = input.kind;
+  const extraction = await extractInWorker(
+    {
+      kind: input.kind,
+      body: input.body,
+      contentType: input.contentType,
+      finalUrl: input.finalUrl,
+    },
+    // A bound already behind the call stops the worker at once.
+    { signal, timeoutMs: Math.max(0, workerMs), stall: input.stall },
+  );
+  if (extraction.outcome === "aborted") throw cancelledError();
+  if (extraction.outcome === "done") {
+    const { markdown, title, notices } = extraction.extracted;
+    return { outcome: "extracted", markdown, title, notices };
+  }
+  // The worker was stopped at its bound (specs/web-fetch.md#extraction-worker): the call read an
+  // entry, so it fails with the timeout naming `extract` and the entry is left as it stands.
+  if (input.hasEntry) return { outcome: "stopped" };
+  // With no entry the fallback becomes the extraction, in a new worker under this stage's signal:
+  // one not done at the deadline is stopped, and the stage fails naming `extract`.
+  const fallback = await fallbackInWorker(
+    { kind, body: input.body, contentType: input.contentType },
+    { signal, timeoutMs: Number.POSITIVE_INFINITY },
+  );
+  if (fallback.outcome !== "done") throw cancelledError();
+  return { outcome: "fallback", kind, markdown: fallback.text, notices: fallback.notices };
 }
 
 /** The `write` stage (specs/web-fetch.md#writing): a write cut by its signal fails with the stage's timeout. */
@@ -565,6 +644,7 @@ async function fetchAndStore(
       bytes: response.body.length,
       fileName,
       fileBytes: response.body.length,
+      plainText: false,
       extractedSha256: sha256(markdown),
       contentModel: null,
       reformat: null,
@@ -589,12 +669,21 @@ async function fetchAndStore(
         body: response.body,
         contentType: response.contentType,
         finalUrl: response.finalUrl,
+        // specs/web-fetch.md#extraction-worker: a worker stopped at its bound serves the fallback only
+        // when the call read no entry; with one it fails the call, which serves the stale copy.
+        hasEntry: previous !== undefined,
+        stall: clock.stall === "extract",
       },
       signal,
       clock.untilReserve(),
     ),
   );
+  // specs/web-fetch.md#extraction-worker: the deadline passes while the fallback runs.
+  if (result.outcome === "stopped") throw clock.failure("extract");
   notices.push(...result.notices);
+  if (result.outcome === "fallback") {
+    notices.push(timeoutNotice(clock.elapsed() / 1000, result.kind));
+  }
   const meta: Meta = {
     url: params.url,
     canonicalUrl: canonical,
@@ -604,10 +693,11 @@ async function fetchAndStore(
     contentType: response.contentType ?? "",
     etag: response.etag,
     lastModified: response.lastModified,
-    title: result.title,
+    title: result.outcome === "fallback" ? null : result.title,
     bytes: response.body.length,
     fileName: null,
     fileBytes: null,
+    plainText: result.outcome === "fallback",
     extractedSha256: sha256(result.markdown),
     contentModel: null,
     reformat: null,
@@ -867,6 +957,7 @@ async function runCall(
     metaPath: paths.displayMeta,
     contentModel: final.meta.contentModel ?? null,
     task: task === null ? null : { taskId: task.taskId, joined: task.joined },
+    plainText: final.meta.plainText === true,
     file: storedFile,
     timings: clock.report(),
     notices,

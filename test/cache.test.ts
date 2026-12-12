@@ -133,6 +133,7 @@ test("4.2 an unreformatted entry holds content.md and meta.json with every field
     "fileSha256",
     "finalUrl",
     "lastModified",
+    "plainText",
     "reformat",
     "status",
     "title",

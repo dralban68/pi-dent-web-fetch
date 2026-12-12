@@ -85,6 +85,8 @@ export interface Meta {
   /** The stored file's size in bytes, null when the entry stores no file. */
   readonly fileBytes?: number | null;
   readonly extractedSha256: string;
+  /** Whether the extraction is the fallback of specs/web-fetch.md#extraction-worker; absent only in an older entry. */
+  readonly plainText?: boolean;
   /** SHA-256 of `content.md`; absent only in an entry written by an older version (specs/web-fetch.md#entry-layout). */
   readonly contentSha256?: string;
   /** SHA-256 of the stored file, null when the entry stores none; absent only in an older entry (specs/web-fetch.md#entry-layout). */
@@ -306,6 +308,8 @@ export function isMeta(value: unknown): value is Meta {
     (value.fileBytes === undefined || isNullableNumber(value.fileBytes)) &&
     ((value.fileName ?? null) === null) === ((value.fileBytes ?? null) === null) &&
     isHash(value.extractedSha256) &&
+    // An entry written by an older version may lack `plainText`, which is read as false.
+    (value.plainText === undefined || typeof value.plainText === "boolean") &&
     // An entry written by an older version may lack the hashes of content.md and the stored file.
     (value.contentSha256 === undefined || isHash(value.contentSha256)) &&
     (value.fileSha256 === undefined || value.fileSha256 === null || isHash(value.fileSha256)) &&
@@ -642,7 +646,7 @@ function normalizeMeta(meta: Meta, rawReformat: unknown, hasExtracted: boolean):
   const legacy = hasExtracted ? (reformat?.model ?? null) : null;
   const contentModel = meta.contentModel === undefined ? legacy : meta.contentModel;
   const files = meta.fileName === undefined ? { fileName: null, fileBytes: null } : {};
-  return { ...meta, ...files, contentModel, reformat };
+  return { ...meta, ...files, contentModel, reformat, plainText: meta.plainText ?? false };
 }
 
 /**

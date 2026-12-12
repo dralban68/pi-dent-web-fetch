@@ -104,7 +104,13 @@ test("5.10 the extraction worker entry starts and extracts from a clean install"
     worker.once("error", reject);
     worker.once("exit", (code) => reject(new Error(`the worker exited with code ${code}`)));
   });
-  worker.postMessage({ kind: "markdown", text: "# Hi\n\nbody", finalUrl: "https://example.test/" });
+  worker.postMessage({
+    type: "extract",
+    kind: "markdown",
+    body: Buffer.from("# Hi\n\nbody", "utf8"),
+    contentType: "text/markdown; charset=utf-8",
+    finalUrl: "https://example.test/",
+  });
   assert.deepEqual(await reply, {
     type: "done",
     extracted: { markdown: "# Hi\n\nbody", title: "Hi", notices: [] },
