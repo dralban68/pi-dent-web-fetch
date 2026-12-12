@@ -165,18 +165,56 @@ export function createReformatInstance(): ReformatInstance {
   };
 }
 
-/** A task this process runs for an entry: its model string and budget (specs/web-fetch.md#reuse). */
-interface RunningTask {
+/** The abort reason of a task a later call stops for a newer extraction (specs/web-fetch.md#reuse). */
+const PREVIOUS_EXTRACTION = "the extraction was replaced by a newer fetch";
+
+/**
+ * The process's record of one reformat task (specs/web-fetch.md#reuse): the model string and budget a
+ * joining call follows, the extraction it reformats, and how a later call stops it. It is kept from
+ * the `register` request or the standalone start until the task ends.
+ */
+class TaskRecord {
   readonly model: string;
   readonly budgetMs: number;
+  readonly sourceSha256: string;
+  /** `true` once `run` was called: a job pi-dent cancels while queued before then starts no task. */
+  started = false;
+  private readonly stopper = new AbortController();
+  private settleStopped: () => void = () => {};
+  private readonly stopped: Promise<void>;
+
+  constructor(model: string, budgetMs: number, sourceSha256: string) {
+    this.model = model;
+    this.budgetMs = budgetMs;
+    this.sourceSha256 = sourceSha256;
+    this.stopped = new Promise<void>((settle) => {
+      this.settleStopped = settle;
+    });
+  }
+
+  /** The signal a task ends by when a later call stops it (specs/web-fetch.md#reuse). */
+  get signal(): AbortSignal {
+    return this.stopper.signal;
+  }
+
+  /** Stops the task as a replaced entry does, settling it `cancelled`; resolves once it has. */
+  stop(): Promise<void> {
+    if (!this.stopper.signal.aborted) this.stopper.abort(new Error(PREVIOUS_EXTRACTION));
+    return this.stopped;
+  }
+
+  /** The task ended, or its job left the job table without starting it. */
+  end(): void {
+    this.settleStopped();
+  }
 }
 
 /** The running tasks, kept once per process by the entry directory's absolute path (specs/web-fetch.md#writing). */
 const RUNNING_KEY = Symbol.for("pi-dent-web-fetch:reformat-tasks");
-function processRecord(): Map<string, RunningTask> {
+function processRecord(): Map<string, TaskRecord> {
   const held: unknown = Reflect.get(globalThis, RUNNING_KEY);
   if (held instanceof Map) return held;
-  const fresh = new Map<string, RunningTask>();
+  const fresh = new Map<string, TaskRecord>();
   Reflect.set(globalThis, RUNNING_KEY, fresh);
   return fresh;
 }
@@ -190,6 +228,21 @@ export function entryKey(paths: EntryPaths): string {
 /** Whether a task of this process runs for the entry. */
 export function runsInProcess(paths: EntryPaths): boolean {
   return runningTasks.has(entryKey(paths));
+}
+
+/**
+ * The record of the entry's task a call may join (specs/web-fetch.md#reuse). A job pi-dent cancels
+ * while it is queued leaves the job table without calling `run` (pi-dent-agent
+ * `specs/extension-task-api.md`, cancellation and stop grace): its record then stands for no task of
+ * this process, so it is forgotten instead of joined.
+ */
+function recordedTask(key: string, bus: EventBus | undefined): TaskRecord | undefined {
+  const record = runningTasks.get(key);
+  if (record === undefined || record.started) return record;
+  if (bus !== undefined && findLive(bus, key)) return record;
+  record.end();
+  runningTasks.delete(key);
+  return undefined;
 }
 
 /** Whether a `running` state is orphaned (specs/web-fetch.md#reuse), `live` telling whether a job or task of the entry lives. */
@@ -306,7 +359,46 @@ export async function reformatStage(input: StageInput): Promise<StageOutcome> {
   }
   if (input.entry.extracted.trim() === "") return skip("the page has no text");
   const piDent = probe(input.events);
-  return withEntryTurn(input.paths.dir, () => decide(input, modelString, model, piDent));
+  const stopped = await stopPrevious(input, modelString, piDent ? input.events : undefined);
+  return withEntryTurn(input.paths.dir, () => decide(input, modelString, model, piDent, stopped));
+}
+
+/** Whether the call reuses the entry (specs/web-fetch.md#reuse, case 1). */
+function reuses(reformat: ReformatMeta | null, modelString: string, sourceSha256: string): boolean {
+  return (
+    reformat !== null &&
+    reformat.model === modelString &&
+    reformat.sourceSha256 === sourceSha256 &&
+    reformat.state === "done" &&
+    !reformat.parts.some((part) => RETRIED.includes(part.result))
+  );
+}
+
+/**
+ * Stops a task of this process whose extraction the entry no longer has (specs/web-fetch.md#reuse, case
+ * 3), and waits for it to settle, its job leaving pi-dent's job table with it: a `register` then
+ * starts a new job instead of joining the doomed one. Outside the entry's turn, so the task's last
+ * write is not held by the turn this call takes next.
+ */
+async function stopPrevious(
+  input: StageInput,
+  modelString: string,
+  bus: EventBus | undefined,
+): Promise<boolean> {
+  const record = recordedTask(entryKey(input.paths), bus);
+  if (record === undefined) return false;
+  const read = await readEntry(input.paths);
+  const entry = typeof read === "string" ? input.entry : read;
+  if (
+    record.sourceSha256 === entry.meta.extractedSha256 ||
+    reuses(entry.meta.reformat, modelString, entry.meta.extractedSha256)
+  ) {
+    return false;
+  }
+  const stopped = record.stop();
+  // A job pi-dent has not started its `run` for may never start: nothing waits for it.
+  if (record.started) await stopped;
+  return true;
 }
 
 /** The three cases of specs/web-fetch.md#reuse, in the stage's turn of the entry. */
@@ -315,23 +407,18 @@ async function decide(
   modelString: string,
   model: TaskModel,
   piDent: boolean,
+  stopped: boolean,
 ): Promise<StageOutcome> {
   const read = await readEntry(input.paths);
   const entry = typeof read === "string" ? input.entry : read;
   const reformat = entry.meta.reformat;
   const key = entryKey(input.paths);
-  const local = runningTasks.get(key);
-  const live = (): boolean =>
-    piDent && input.events !== undefined ? findLive(input.events, key) : local !== undefined;
-  if (
-    reformat !== null &&
-    reformat.model === modelString &&
-    reformat.sourceSha256 === entry.meta.extractedSha256 &&
-    reformat.state === "done" &&
-    !reformat.parts.some((part) => RETRIED.includes(part.result))
-  ) {
+  if (reuses(reformat, modelString, entry.meta.extractedSha256)) {
     return { entry, notices: [], task: null };
   }
+  const bus = piDent ? input.events : undefined;
+  const local = recordedTask(key, bus);
+  const live = (): boolean => (bus === undefined ? local !== undefined : findLive(bus, key));
   const orphanMs = input.limits.orphan ?? TASK_LIMITS.orphan;
   if (reformat?.state === "running") {
     const isLive = live();
@@ -345,7 +432,13 @@ async function decide(
   }
   // The stage passed its deadline: the call reports the timeout and starts nothing.
   if (input.signal.aborted) return { entry, notices: [], task: null };
-  const record: RunningTask = { model: modelString, budgetMs: input.budgetMs };
+  // specs/web-fetch.md#reuse case 3: a task of this process whose extraction this entry no longer has
+  // (a refetch replaced it) is stopped first, and never joined. The stop landed before this turn; a
+  // record that changed since is stopped here without waiting, and not joined either.
+  const previous =
+    local !== undefined && local.sourceSha256 !== entry.meta.extractedSha256 ? local : undefined;
+  if (previous !== undefined) void previous.stop();
+  const record = new TaskRecord(modelString, input.budgetMs, entry.meta.extractedSha256);
   const spec: TaskSpec = {
     record,
     paths: input.paths,
@@ -358,11 +451,14 @@ async function decide(
     sourceSha256: entry.meta.extractedSha256,
     instance: input.instance,
   };
-  const taskModel = local?.model ?? modelString;
+  const taskModel = previous === undefined ? (local?.model ?? modelString) : modelString;
   const notices: string[] = [];
+  if (stopped || previous !== undefined) {
+    notices.push("Reformat task for the previous extraction stopped; a new task started.");
+  }
   let task: TaskDetails;
-  if (piDent && input.events !== undefined) {
-    const registered = register(input.events, {
+  if (bus !== undefined) {
+    const registered = register(bus, {
       label: `Reformat ${input.canonical} (${taskModel})`,
       key,
       toolCallId: input.toolCallId,
@@ -380,19 +476,23 @@ async function decide(
     }
     if (!registered.joined) runningTasks.set(key, record);
     task = { taskId: registered.taskId, joined: registered.joined, model: taskModel };
-  } else if (local === undefined) {
+  } else if (local === undefined || previous !== undefined || stopped) {
     runningTasks.set(key, record);
     const notify = (line: string): void => input.notify?.(`pi-dent-web-fetch: ${line}`);
     input.instance.standalone((signal) =>
-      detached(() => runTask(spec, { registry: input.registry, signal, progress: undefined })).then(
-        (outcome) => {
+      detached(async () => {
+        try {
+          const outcome = await runTask(spec, {
+            registry: input.registry,
+            signal,
+            progress: undefined,
+          });
           // specs/web-fetch.md#reformat-progress: standalone, `report` is the only place of the text.
           if (outcome.lastWriteFailed) notify(outcome.settlement.result.split("\n")[0] ?? "");
-        },
-        (error: unknown) => {
+        } catch (error) {
           notify(`Reformat of ${input.canonical} failed: ${failureReason(error)}.`);
-        },
-      ),
+        }
+      }),
     );
     task = { taskId: null, joined: false, model: modelString };
   } else {
@@ -413,8 +513,8 @@ async function decide(
 
 /** What a task is given at its start (specs/web-fetch.md#reformat-task). */
 interface TaskSpec {
-  /** The process record of the task, removed when it ends. */
-  readonly record: RunningTask;
+  /** The process record of the task: ended when it ends, stopped by a later call (specs/web-fetch.md#reuse). */
+  readonly record: TaskRecord;
   readonly paths: EntryPaths;
   readonly location: CacheLocation;
   readonly canonical: string;
@@ -461,11 +561,13 @@ function failureReason(error: unknown): string {
 
 /** Runs one task to its settlement; the process record of the entry ends with it. */
 async function runTask(spec: TaskSpec, runtime: TaskRuntime): Promise<TaskOutcome> {
+  spec.record.started = true;
   try {
     return await new ReformatTask(spec, runtime).run();
   } finally {
     const key = entryKey(spec.paths);
     if (runningTasks.get(key) === spec.record) runningTasks.delete(key);
+    spec.record.end();
   }
 }
 
@@ -501,10 +603,17 @@ class ReformatTask {
       this.finished = settle;
     });
     const cancelBudget = stepTimer(this.spec.budgetMs, () => this.end({ kind: "budget" }));
-    const onAbort = (): void =>
-      this.end({ kind: "abort", message: abortMessage(this.runtime.signal) });
-    if (this.runtime.signal.aborted) onAbort();
-    else this.runtime.signal.addEventListener("abort", onAbort, { once: true });
+    // The task ends on the controller's signal (a kill or the session end) and on the process
+    // record's, a later call stopping it for a newer extraction (specs/web-fetch.md#reuse).
+    const signals = [this.runtime.signal, this.spec.record.signal];
+    const onAbort = (): void => {
+      const source = this.runtime.signal.aborted ? this.runtime.signal : this.spec.record.signal;
+      this.end({ kind: "abort", message: abortMessage(source) });
+    };
+    for (const signal of signals) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
     const heartbeat = setInterval(
       () => this.enqueue(() => this.writeMeta("running")),
       this.spec.limits.heartbeat ?? TASK_LIMITS.heartbeat,
@@ -518,7 +627,7 @@ class ReformatTask {
     } finally {
       cancelBudget();
       clearInterval(heartbeat);
-      this.runtime.signal.removeEventListener("abort", onAbort);
+      for (const signal of signals) signal.removeEventListener("abort", onAbort);
     }
   }
 
