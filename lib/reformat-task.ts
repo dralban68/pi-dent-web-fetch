@@ -46,6 +46,7 @@ import {
   type TaskModel,
   type TaskRegistry,
 } from "./reformat.ts";
+import { stepTimer } from "./timer.ts";
 
 /** The durations of specs/web-fetch.md#test-seam this module uses, in ms. */
 export interface TaskLimits {
@@ -66,30 +67,8 @@ export const TASK_LIMITS = {
 /** Completions that run at once per extension instance (specs/web-fetch.md#chunks). */
 export const COMPLETION_PLACES = 4;
 
-/** The longest delay `setTimeout` honours; it fires at once above it. */
-const MAX_TIMER_MS = 2_147_483_647;
-
 /** The reason a standalone task's signal aborts with at `session_shutdown`. */
 const SESSION_ENDED = "the session ended";
-
-/**
- * Calls `fire` `ms` from now, armed in steps of at most the longest timer delay, so that a long
- * budget fires at its time and not before (specs/web-fetch.md#timeout-and-cap). Returns the cancel.
- */
-export function armTimer(ms: number, fire: () => void): () => void {
-  const at = Date.now() + ms;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const arm = (): void => {
-    const left = at - Date.now();
-    if (left <= 0) {
-      fire();
-      return;
-    }
-    timer = setTimeout(arm, Math.min(left, MAX_TIMER_MS));
-  };
-  timer = setTimeout(arm, Math.min(Math.max(0, ms), MAX_TIMER_MS));
-  return () => clearTimeout(timer);
-}
 
 /**
  * Runs work in the async context of this module's load: a task started inside a call holds none of
@@ -521,7 +500,7 @@ class ReformatTask {
     const done = new Promise<void>((settle) => {
       this.finished = settle;
     });
-    const cancelBudget = armTimer(this.spec.budgetMs, () => this.end({ kind: "budget" }));
+    const cancelBudget = stepTimer(this.spec.budgetMs, () => this.end({ kind: "budget" }));
     const onAbort = (): void =>
       this.end({ kind: "abort", message: abortMessage(this.runtime.signal) });
     if (this.runtime.signal.aborted) onAbort();
