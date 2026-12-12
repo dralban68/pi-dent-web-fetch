@@ -8,7 +8,9 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 
 import type { WebConfig } from "../lib/config.ts";
+import type { EventBus } from "../lib/extension-task.ts";
 import type { Registry } from "../lib/reformat.ts";
+import type { ReformatInstance } from "../lib/reformat-task.ts";
 import type { Stage } from "../lib/errors.ts";
 import {
   runWebFetch,
@@ -87,35 +89,67 @@ export interface StubReply {
   readonly text?: string;
   readonly stopReason?: string;
   readonly throws?: boolean;
+  /** Never answers; the completion ends only by its abort signal. */
+  readonly hang?: boolean;
 }
 
-/** A model registry whose one completion per call answers by `reply`, recording each prompt. */
+/**
+ * A model registry whose one completion per call answers by `reply`, recording each prompt, the
+ * lookups by `find`, and the most completions running at once. An aborted completion ends with
+ * the stop reason `aborted`, as a provider's stream does.
+ */
 export function stubRegistry(
-  reply: (prompt: string, index: number) => StubReply,
+  reply: (prompt: string, index: number) => StubReply | Promise<StubReply>,
   models: StubModel[] = [{ provider: "stub", id: "fast", maxTokens: 8000, reasoning: false }],
   auth = true,
 ) {
   const prompts: string[] = [];
+  const finds: string[] = [];
+  const load = { running: 0, most: 0 };
   const registry = {
     getAll: () => models,
     hasConfiguredAuth: () => auth,
-    streamSimple(_model: unknown, context: { messages: { content: string }[] }) {
+    find(provider: string, id: string) {
+      finds.push(`${provider}/${id}`);
+      return models.find((model) => model.provider === provider && model.id === id);
+    },
+    streamSimple(
+      _model: unknown,
+      context: { messages: { content: string }[] },
+      options: { signal?: AbortSignal } = {},
+    ) {
       const prompt = context.messages[0]?.content ?? "";
       const index = prompts.length;
       prompts.push(prompt);
+      load.running += 1;
+      load.most = Math.max(load.most, load.running);
+      const aborted = new Promise<StubReply>((resolve) => {
+        const signal = options.signal;
+        if (signal?.aborted === true) resolve({ stopReason: "aborted" });
+        signal?.addEventListener("abort", () => resolve({ stopReason: "aborted" }), { once: true });
+      });
       return {
         async result() {
-          const answer = reply(prompt, index);
-          if (answer.throws === true) throw new Error("provider down");
-          return {
-            content: [{ type: "text", text: answer.text ?? "" }],
-            stopReason: answer.stopReason ?? "stop",
-          };
+          try {
+            const answer = await Promise.race([
+              Promise.resolve(reply(prompt, index)).then((value) =>
+                value.hang === true ? aborted : value,
+              ),
+              aborted,
+            ]);
+            if (answer.throws === true) throw new Error("provider down");
+            return {
+              content: [{ type: "text", text: answer.text ?? "" }],
+              stopReason: answer.stopReason ?? "stop",
+            };
+          } finally {
+            load.running -= 1;
+          }
         },
       };
     },
   };
-  return { registry: registry as unknown as Registry, prompts };
+  return { registry: registry as unknown as Registry, prompts, finds, load };
 }
 
 const noModel = stubRegistry(() => ({ text: "" })).registry;
@@ -136,6 +170,12 @@ export interface CallOptions {
   readonly limits?: WebFetchLimits;
   readonly stall?: Stage;
   readonly onUpdate?: ProgressUpdate;
+  /** specs/web-fetch.md#test-seam: the event bus of pi-dent's extension task API. */
+  readonly events?: EventBus;
+  readonly toolCallId?: string;
+  readonly notify?: (message: string) => void;
+  /** The extension instance's reformat state: its completion places and standalone tasks. */
+  readonly instance?: ReformatInstance;
 }
 
 /** Calls the tool's core with the test seam allowing the loopback server. */
@@ -146,8 +186,11 @@ export function call(cwd: string, params: WebFetchParams, options: CallOptions =
       cwd,
       modelRegistry: options.registry ?? noModel,
       sessionManager: { getSessionId: () => options.sessionId ?? "test-session" },
+      toolCallId: options.toolCallId ?? "call-1",
       ...(options.warn === undefined ? {} : { warn: options.warn }),
       ...(options.onUpdate === undefined ? {} : { onUpdate: options.onUpdate }),
+      ...(options.notify === undefined ? {} : { notify: options.notify }),
+      ...(options.instance === undefined ? {} : { reformatInstance: options.instance }),
     },
     options.config ?? { diagnostics: [] },
     options.signal,
@@ -159,6 +202,7 @@ export function call(cwd: string, params: WebFetchParams, options: CallOptions =
       ...(options.resolve === undefined ? {} : { resolve: options.resolve }),
       ...(options.limits === undefined ? {} : { limits: options.limits }),
       ...(options.stall === undefined ? {} : { stall: options.stall }),
+      ...(options.events === undefined ? {} : { events: options.events }),
     },
   );
 }

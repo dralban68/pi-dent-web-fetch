@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import type { WebConfig } from "../lib/config.ts";
+import { createReformatInstance } from "../lib/reformat-task.ts";
 import { call, html, resultText, startServer, stubRegistry, tempDir, text } from "./helpers.ts";
 
 const REFORMAT: WebConfig = { reformatModel: "stub/fast", diagnostics: [] };
@@ -19,16 +20,21 @@ test("4.2 a reformatted entry holds both files; a refetch that makes them equal 
   const server = await startServer(t);
   const cwd = await tempDir(t);
   server.route("/doc", text(SOURCE));
+  const instance = createReformatInstance();
   const { registry } = stubRegistry(() => ({ text: VALID }));
   const reformatted = await call(
     cwd,
-    { url: `${server.origin}/doc`, reformat: true },
-    { config: REFORMAT, registry },
+    { url: `${server.origin}/doc`, action: "reformat" },
+    { config: REFORMAT, registry, instance },
   );
+  await instance.idle();
   const { path } = reformatted.details;
-  assert.deepEqual(await files(cwd, path), ["content.md", "extracted.md", "meta.json"]);
-  assert.equal(await readFile(join(cwd, reformatted.details.extractedPath), "utf8"), SOURCE);
-  assert.ok(resultText(reformatted).includes(`Extracted: ${reformatted.details.extractedPath}\n`));
+  assert.deepEqual(await files(cwd, path), ["content.md", "extracted.md", "meta.json", "reformat"]);
+  const shown = await call(cwd, { url: `${server.origin}/doc` }, { config: REFORMAT, registry });
+  assert.equal(await readFile(join(cwd, shown.details.extractedPath), "utf8"), SOURCE);
+  assert.ok(resultText(shown).includes(`Extracted: ${shown.details.extractedPath}\n`));
+  // The same extraction keeps the reformat; a changed one drops it (specs/web-fetch.md#writing).
+  server.route("/doc", text(VALID));
   const plain = await call(cwd, { url: `${server.origin}/doc`, refresh: true });
   assert.deepEqual(await files(cwd, path), ["content.md", "meta.json"]);
   assert.equal(plain.details.extractedPath, plain.details.path);
@@ -56,6 +62,7 @@ test("4.2 an entry whose extracted.md was deleted is served from the cache", asy
   const server = await startServer(t);
   const cwd = await tempDir(t);
   server.route("/doc", text(SOURCE));
+  const instance = createReformatInstance();
   const { registry } = stubRegistry(() => ({ text: VALID }));
   const first = await call(cwd, { url: `${server.origin}/doc` });
   await rm(join(cwd, first.details.path, "..", "extracted.md"), { force: true });
@@ -63,26 +70,30 @@ test("4.2 an entry whose extracted.md was deleted is served from the cache", asy
   assert.equal(again.details.status, "cached");
   assert.equal(server.requests.length, 1);
   // The reformat reads the extraction from content.md.
-  const reformatted = await call(
+  await call(
     cwd,
-    { url: `${server.origin}/doc`, reformat: true },
-    { config: REFORMAT, registry },
+    { url: `${server.origin}/doc`, action: "reformat" },
+    { config: REFORMAT, registry, instance },
   );
-  assert.equal(reformatted.details.reformat?.reformatted, 1);
-  assert.equal(await readFile(join(cwd, reformatted.details.extractedPath), "utf8"), SOURCE);
+  await instance.idle();
+  const shown = await call(cwd, { url: `${server.origin}/doc` });
+  assert.equal(shown.details.reformat?.reformatted, 1);
+  assert.equal(await readFile(join(cwd, shown.details.extractedPath), "utf8"), SOURCE);
 });
 
 test("4.2 without extracted.md, a content.md that no longer matches extractedSha256 is unreadable", async (t) => {
   const server = await startServer(t);
   const cwd = await tempDir(t);
   server.route("/doc", text(SOURCE));
+  const instance = createReformatInstance();
   const { registry } = stubRegistry(() => ({ text: VALID }));
   const reformatted = await call(
     cwd,
-    { url: `${server.origin}/doc`, reformat: true },
-    { config: REFORMAT, registry },
+    { url: `${server.origin}/doc`, action: "reformat" },
+    { config: REFORMAT, registry, instance },
   );
-  await rm(join(cwd, reformatted.details.extractedPath), { force: true });
+  await instance.idle();
+  await rm(join(cwd, reformatted.details.path, "..", "extracted.md"), { force: true });
   const again = await call(cwd, { url: `${server.origin}/doc` });
   assert.equal(again.details.status, "fetched");
   assert.ok(
@@ -147,6 +158,7 @@ test("7.1 a configured reformat model starts no reformat; only the parameter sta
   const server = await startServer(t);
   const cwd = await tempDir(t);
   server.route("/doc", text(SOURCE));
+  const instance = createReformatInstance();
   const { registry, prompts } = stubRegistry(() => ({ text: VALID }));
   const modelOnly: WebConfig = { reformatModel: "stub/fast", diagnostics: [] };
   const plain = await call(cwd, { url: `${server.origin}/doc` }, { config: modelOnly, registry });
@@ -155,14 +167,15 @@ test("7.1 a configured reformat model starts no reformat; only the parameter sta
   const asked = await tempDir(t);
   const on = await call(
     asked,
-    { url: `${server.origin}/doc`, reformat: true },
-    { config: modelOnly, registry },
+    { url: `${server.origin}/doc`, action: "reformat" },
+    { config: modelOnly, registry, instance },
   );
-  assert.equal(on.details.reformat?.reformatted, 1);
+  await instance.idle();
   assert.deepEqual(await files(asked, on.details.path), [
     "content.md",
     "extracted.md",
     "meta.json",
+    "reformat",
   ]);
   assert.equal(prompts.length, 1, "one completion, for the call that requested the reformat");
 });
@@ -171,13 +184,16 @@ test("7.1 a reformat whose every chunk is kept leaves no extracted.md", async (t
   const server = await startServer(t);
   const cwd = await tempDir(t);
   server.route("/doc", text(SOURCE));
+  const instance = createReformatInstance();
   const { registry } = stubRegistry(() => ({ text: "completely different words" }));
   const result = await call(
     cwd,
-    { url: `${server.origin}/doc`, reformat: true },
-    { config: REFORMAT, registry },
+    { url: `${server.origin}/doc`, action: "reformat" },
+    { config: REFORMAT, registry, instance },
   );
-  assert.equal(result.details.reformat?.reformatted, 0);
-  assert.deepEqual(await files(cwd, result.details.path), ["content.md", "meta.json"]);
-  assert.ok(!resultText(result).includes("\nExtracted: "));
+  await instance.idle();
+  const shown = await call(cwd, { url: `${server.origin}/doc` });
+  assert.equal(shown.details.reformat?.reformatted, 0);
+  assert.deepEqual(await files(cwd, result.details.path), ["content.md", "meta.json", "reformat"]);
+  assert.ok(!resultText(shown).includes("\nExtracted: "));
 });

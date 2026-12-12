@@ -10,9 +10,9 @@ import { createTurns } from "./turns.ts";
 
 export const NOTICE_UNREADABLE = "The cache entry was unreadable and has been replaced.";
 
+/** The reasons of specs/web-fetch.md#kept-chunks, in that table's order. */
 export const KEPT_REASONS = [
   "too long",
-  "chunk limit",
   "timed out",
   "model error",
   "truncated",
@@ -22,20 +22,51 @@ export const KEPT_REASONS = [
   "text changed",
 ] as const;
 export type KeptReason = (typeof KEPT_REASONS)[number];
-export type PartResult = "reformatted" | KeptReason;
+export type PartResult = "reformatted" | "pending" | KeptReason;
+/** The results a chunk file holds (specs/web-fetch.md#reformat-task). */
+export const CHUNK_FILE_RESULTS = [
+  "reformatted",
+  "truncated",
+  "empty output",
+  "code changed",
+  "links changed",
+  "text changed",
+] as const;
+export type ChunkFileResult = (typeof CHUNK_FILE_RESULTS)[number];
+/** `chunk limit`, a result of older versions, is read as `timed out` (specs/web-fetch.md#kept-chunks). */
+const LEGACY_CHUNK_LIMIT = "chunk limit";
 
 export interface ReformatPart {
   readonly result: PartResult;
   readonly length: number;
 }
 
+export type ReformatState = "running" | "done" | "interrupted";
+
+/** `reformat` of `meta.json` (specs/web-fetch.md#entry-layout). */
 export interface ReformatMeta {
   readonly model: string;
   readonly sourceSha256: string;
+  readonly state: ReformatState;
+  readonly startedAt: string | null;
+  readonly progressAt: string | null;
+  readonly updatedAt: string | null;
+  readonly finishedAt: string | null;
+  readonly report: string | null;
   readonly chunks: number;
+  readonly pending: number;
   readonly reformatted: number;
   readonly kept: Partial<Record<KeptReason, number>>;
   readonly parts: readonly ReformatPart[];
+}
+
+/** A chunk file `reformat/<n>.json` (specs/web-fetch.md#reformat-task). */
+export interface ChunkFile {
+  readonly model: string;
+  readonly sourceSha256: string;
+  readonly chunkSha256: string;
+  readonly result: ChunkFileResult;
+  readonly text: string | null;
 }
 
 export interface Meta {
@@ -58,6 +89,8 @@ export interface Meta {
   readonly contentSha256?: string;
   /** SHA-256 of the stored file, null when the entry stores none; absent only in an older entry (specs/web-fetch.md#entry-layout). */
   readonly fileSha256?: string | null;
+  /** The model whose output `content.md` holds; absent only in an older entry (specs/web-fetch.md#entry-layout). */
+  readonly contentModel?: string | null;
   readonly reformat: ReformatMeta | null;
 }
 
@@ -72,11 +105,14 @@ export interface EntryPaths {
   readonly content: string;
   readonly extracted: string;
   readonly meta: string;
+  /** The directory of the chunk files (specs/web-fetch.md#entry-layout). */
+  readonly chunks: string;
   /** `content.md` relative to cwd, with `/` separators, when it is under cwd (specs/web-fetch.md#cache-location). */
   readonly relativeContent: string | undefined;
   /** The display paths of specs/web-fetch.md#cache-location. */
   readonly displayContent: string;
   readonly displayExtracted: string;
+  readonly displayMeta: string;
 }
 
 /** The path of a stored file inside the entry (specs/web-fetch.md#stored-files). */
@@ -130,15 +166,18 @@ export function entryPaths(cwd: string, cacheDir: string, canonical: string): En
   const dir = join(cacheDir, entryDirectory(canonical));
   const content = join(dir, "content.md");
   const extracted = join(dir, "extracted.md");
+  const meta = join(dir, "meta.json");
   const relativeContent = relativeUnder(cwd, content);
   return {
     dir,
     content,
     extracted,
-    meta: join(dir, "meta.json"),
+    meta,
+    chunks: join(dir, "reformat"),
     relativeContent,
     displayContent: relativeContent ?? content,
     displayExtracted: relativeUnder(cwd, extracted) ?? extracted,
+    displayMeta: relativeUnder(cwd, meta) ?? meta,
   };
 }
 
@@ -157,22 +196,25 @@ const STORED_NAME = /^file\.[a-z0-9]{1,8}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const isHash = (value: unknown): value is string => isString(value) && HASH.test(value);
 
-function isReason(value: unknown): value is KeptReason {
-  return KEPT_REASONS.some((reason) => reason === value);
+function isReason(value: unknown): boolean {
+  return value === LEGACY_CHUNK_LIMIT || KEPT_REASONS.some((reason) => reason === value);
 }
 
-function isPart(value: unknown): value is ReformatPart {
+function isPart(value: unknown): boolean {
   return (
     isRecord(value) &&
-    (value.result === "reformatted" || isReason(value.result)) &&
+    (value.result === "reformatted" || value.result === "pending" || isReason(value.result)) &&
     isNumber(value.length)
   );
 }
 
-function isReformat(value: unknown): value is ReformatMeta {
+const STATES: readonly unknown[] = ["running", "done", "interrupted"];
+
+/** A `reformat` object, of this version or an older one (specs/web-fetch.md#entry-layout). */
+function isReformat(value: unknown): boolean {
   if (!isRecord(value)) return false;
   const kept = value.kept;
-  return (
+  const shared =
     isString(value.model) &&
     isString(value.sourceSha256) &&
     isNumber(value.chunks) &&
@@ -180,8 +222,68 @@ function isReformat(value: unknown): value is ReformatMeta {
     isRecord(kept) &&
     Object.entries(kept).every(([key, count]) => isReason(key) && isNumber(count)) &&
     Array.isArray(value.parts) &&
-    value.parts.every(isPart)
+    value.parts.every(isPart);
+  // An older version wrote no state, and none of the fields that come with it.
+  if (!shared || value.state === undefined) return shared;
+  return (
+    STATES.includes(value.state) &&
+    isNullableString(value.startedAt) &&
+    isNullableString(value.progressAt) &&
+    isNullableString(value.updatedAt) &&
+    isNullableString(value.finishedAt) &&
+    (value.report === undefined || isNullableString(value.report)) &&
+    isNumber(value.pending)
   );
+}
+
+function keptReason(value: unknown): KeptReason | undefined {
+  if (value === LEGACY_CHUNK_LIMIT) return "timed out";
+  return KEPT_REASONS.find((reason) => reason === value);
+}
+
+function partOf(value: unknown): ReformatPart {
+  const part = isRecord(value) ? value : {};
+  const length = isNumber(part.length) ? part.length : 0;
+  const result: PartResult =
+    part.result === "reformatted" || part.result === "pending"
+      ? part.result
+      : (keptReason(part.result) ?? "model error");
+  return { result, length };
+}
+
+/** A `reformat` object checked by `isReformat`, in this version's form (specs/web-fetch.md#entry-layout). */
+function normalizeReformat(value: Record<string, unknown>): ReformatMeta {
+  const kept: Partial<Record<KeptReason, number>> = {};
+  const counts = isRecord(value.kept) ? value.kept : {};
+  for (const [key, count] of Object.entries(counts)) {
+    const reason = keptReason(key);
+    if (reason !== undefined && isNumber(count)) kept[reason] = (kept[reason] ?? 0) + count;
+  }
+  const ordered: Partial<Record<KeptReason, number>> = {};
+  for (const reason of KEPT_REASONS) {
+    const count = kept[reason];
+    if (count !== undefined) ordered[reason] = count;
+  }
+  const text = (key: string): string | null => {
+    const field = value[key];
+    return isString(field) ? field : null;
+  };
+  const state = value.state;
+  return {
+    model: text("model") ?? "",
+    sourceSha256: text("sourceSha256") ?? "",
+    state: state === "running" || state === "interrupted" ? state : "done",
+    startedAt: text("startedAt"),
+    progressAt: text("progressAt"),
+    updatedAt: text("updatedAt"),
+    finishedAt: text("finishedAt"),
+    report: text("report"),
+    chunks: isNumber(value.chunks) ? value.chunks : 0,
+    pending: state === undefined || !isNumber(value.pending) ? 0 : value.pending,
+    reformatted: isNumber(value.reformatted) ? value.reformatted : 0,
+    kept: ordered,
+    parts: Array.isArray(value.parts) ? value.parts.map(partOf) : [],
+  };
 }
 
 export function isMeta(value: unknown): value is Meta {
@@ -207,6 +309,7 @@ export function isMeta(value: unknown): value is Meta {
     // An entry written by an older version may lack the hashes of content.md and the stored file.
     (value.contentSha256 === undefined || isHash(value.contentSha256)) &&
     (value.fileSha256 === undefined || value.fileSha256 === null || isHash(value.fileSha256)) &&
+    (value.contentModel === undefined || isNullableString(value.contentModel)) &&
     (value.reformat === null || isReformat(value.reformat))
   );
 }
@@ -251,8 +354,8 @@ async function readEntryFiles(paths: EntryPaths): Promise<Entry | "absent" | "un
   } catch {
     return "unreadable";
   }
-  if (!isMeta(parsed)) return "unreadable";
-  const meta = normalizeMeta(parsed);
+  if (!isMeta(parsed) || !isRecord(parsed)) return "unreadable";
+  const meta = normalizeMeta(parsed, parsed.reformat, extractedText !== undefined);
   const name: string | null = meta.fileName ?? null;
   let stored: Buffer | undefined;
   if (name !== null) {
@@ -297,11 +400,19 @@ export interface EntryWrite {
   readonly meta: Meta;
   /** The stored file and its `file.<ext>` path in the entry directory (specs/web-fetch.md#stored-files). */
   readonly file?: readonly [path: string, content: Buffer];
+  /**
+   * A fetch's write (specs/web-fetch.md#writing): it keeps the latest `reformat`, `contentModel` and
+   * `content.md` when that reformat's source is this extraction, else sets both fields to null
+   * and removes the chunk files.
+   */
+  readonly fromFetch?: boolean;
 }
 
 export interface WriteOutcome {
   /** The `meta.json` written, holding the hashes of the files renamed before it. */
   readonly meta: Meta;
+  /** The `content.md` written. */
+  readonly content: string;
   /** What the call reports, e.g. a stored file that could not be removed (specs/web-fetch.md#writing). */
   readonly notices: readonly string[];
 }
@@ -344,23 +455,109 @@ export async function writeEntryFiles(
   const notices: string[] = [];
   // One turn covers the renames and what the write removes after them, so no other turn of the entry
   // can rename a stored file into the path this write is about to clear (specs/web-fetch.md#writing).
-  const meta = await withEntryTurn(paths.dir, async () => {
-    const next = await hashEntry(paths, entry);
-    const separate = entry.extracted !== entry.content;
+  return withEntryTurn(paths.dir, async () => {
+    const { write, dropChunks } =
+      entry.fromFetch === true
+        ? await mergeLatest(paths, entry)
+        : { write: entry, dropChunks: false };
+    const next = await hashEntry(paths, write);
+    const separate = write.extracted !== write.content;
     const files: (readonly [path: string, content: string | Buffer])[] = [
-      ...(entry.file === undefined ? [] : [entry.file]),
-      ...(separate ? [[paths.extracted, entry.extracted] as const] : []),
-      [paths.content, entry.content],
+      ...(write.file === undefined ? [] : [write.file]),
+      ...(separate ? [[paths.extracted, write.extracted] as const] : []),
+      [paths.content, write.content],
       [paths.meta, serializeMeta(next)],
     ];
     const keep = new Set<string>(next.fileName == null ? [] : [next.fileName]);
-    if (entry.file !== undefined) keep.add(basename(entry.file[0]));
+    if (write.file !== undefined) keep.add(basename(write.file[0]));
     await writeEntry(location, paths, files, signal);
     if (!separate) await removeDuplicate(paths.dir, paths.extracted);
     await removeStrayFiles(paths.dir, keep, notices);
-    return next;
+    if (dropChunks) {
+      try {
+        await rm(paths.chunks, { recursive: true, force: true });
+      } catch (error) {
+        notices.push(removeNotice(paths.chunks, error));
+      }
+    }
+    return { meta: next, content: write.content, notices };
   });
-  return { meta, notices };
+}
+
+/**
+ * A fetch's write started from the latest `meta.json` (specs/web-fetch.md#writing): the latest
+ * reformat, its `contentModel` and `content.md` are kept when its source is this extraction.
+ */
+async function mergeLatest(
+  paths: EntryPaths,
+  entry: EntryWrite,
+): Promise<{ write: EntryWrite; dropChunks: boolean }> {
+  const latest = await readEntryFiles(paths);
+  const reformat = typeof latest === "string" ? null : latest.meta.reformat;
+  if (typeof latest !== "string" && reformat?.sourceSha256 === sha256(entry.extracted)) {
+    const meta: Meta = {
+      ...entry.meta,
+      contentModel: latest.meta.contentModel ?? null,
+      reformat,
+    };
+    return { write: { ...entry, content: latest.content, meta }, dropChunks: false };
+  }
+  const meta: Meta = { ...entry.meta, contentModel: null, reformat: null };
+  return { write: { ...entry, content: entry.extracted, meta }, dropChunks: true };
+}
+
+function isChunkFile(value: unknown): value is ChunkFile {
+  return (
+    isRecord(value) &&
+    isString(value.model) &&
+    isString(value.sourceSha256) &&
+    isString(value.chunkSha256) &&
+    CHUNK_FILE_RESULTS.some((result) => result === value.result) &&
+    isNullableString(value.text)
+  );
+}
+
+/** The path of chunk file `<n>` (specs/web-fetch.md#entry-layout). */
+export function chunkFilePath(paths: EntryPaths, index: number): string {
+  return join(paths.chunks, `${index}.json`);
+}
+
+/** Chunk file `<n>`, `"absent"`, or `"unreadable"` when it does not parse with its types (specs/web-fetch.md#reformat-task). */
+export async function readChunkFile(
+  paths: EntryPaths,
+  index: number,
+): Promise<ChunkFile | "absent" | "unreadable"> {
+  let text: string | undefined;
+  try {
+    text = await readOptional(chunkFilePath(paths, index));
+  } catch {
+    // A chunk file that cannot be read is reported as unreadable by the task's result.
+    return "unreadable";
+  }
+  if (text === undefined) return "absent";
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isChunkFile(parsed) ? parsed : "unreadable";
+  } catch {
+    return "unreadable";
+  }
+}
+
+/** Writes chunk file `<n>` through a temporary file and a rename (specs/web-fetch.md#writing). */
+export async function writeChunkFile(
+  paths: EntryPaths,
+  index: number,
+  file: ChunkFile,
+): Promise<void> {
+  const temp = join(paths.chunks, `.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    await mkdir(paths.chunks, { recursive: true });
+    await writeFile(temp, `${JSON.stringify(file)}\n`);
+    await rename(temp, chunkFilePath(paths, index));
+  } catch (error) {
+    await rm(temp, { force: true });
+    throw new CacheWriteError(paths.dir, errorMessage(error), { renamed: false, cut: false });
+  }
 }
 
 /**
@@ -436,9 +633,16 @@ async function isFile(path: string): Promise<boolean> {
   }
 }
 
-/** Fills the fields an older entry may lack (specs/web-fetch.md#entry-layout). */
-function normalizeMeta(meta: Meta): Meta {
-  return meta.fileName === undefined ? { ...meta, fileName: null, fileBytes: null } : meta;
+/**
+ * Fills the fields an older entry may lack and reads its `reformat` in this version's form
+ * (specs/web-fetch.md#entry-layout).
+ */
+function normalizeMeta(meta: Meta, rawReformat: unknown, hasExtracted: boolean): Meta {
+  const reformat = isRecord(rawReformat) ? normalizeReformat(rawReformat) : null;
+  const legacy = hasExtracted ? (reformat?.model ?? null) : null;
+  const contentModel = meta.contentModel === undefined ? legacy : meta.contentModel;
+  const files = meta.fileName === undefined ? { fileName: null, fileBytes: null } : {};
+  return { ...meta, ...files, contentModel, reformat };
 }
 
 /**

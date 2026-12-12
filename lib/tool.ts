@@ -14,7 +14,6 @@ import { Type } from "typebox";
 import {
   CacheWriteError,
   NOTICE_UNREADABLE,
-  KEPT_REASONS,
   entryPaths,
   filePath,
   readEntry,
@@ -34,14 +33,13 @@ import {
   WebFetchError,
   WebFetchTimeoutError,
   cancelledError,
-  errorMessage,
   type Stage,
   type TimeoutStage,
 } from "./errors.ts";
 import { extract } from "./extract.ts";
 import { fetchPage, systemResolver, type FetchResponse, type Resolver } from "./http.ts";
 import { chooseLocation, relativeUnder, type CacheLocation } from "./location.ts";
-import { resolveModelString } from "./model.ts";
+import type { EventBus } from "./extension-task.ts";
 import {
   NOTICE_NO_TEXT,
   NOTICE_PAGE_LIMIT,
@@ -51,7 +49,20 @@ import {
   noticeFailed,
   pagesToMarkdown,
 } from "./pdf.ts";
-import { isReusable, reformat, type Registry } from "./reformat.ts";
+import type { Registry } from "./reformat.ts";
+import {
+  TASK_LIMITS,
+  createReformatInstance,
+  entryState,
+  isOrphaned,
+  reformatStage,
+  runsInProcess,
+  type ReformatInstance,
+  type StageInput,
+  type StageOutcome,
+  type TaskDetails,
+  type TaskLimits,
+} from "./reformat-task.ts";
 import { canonicalIp } from "./address.ts";
 import { stepTimer } from "./timer.ts";
 import { boundTurns } from "./turns.ts";
@@ -61,6 +72,8 @@ export const PREVIEW_CHARS = 4000;
 export const DEFAULT_MAX_AGE_HOURS = 24;
 /** The default of the `timeout` parameter, in seconds (`deadline` of specs/web-fetch.md#timeout-and-cap). */
 export const DEFAULT_TIMEOUT_SECONDS = 300;
+/** The default of the `timeout` parameter for `reformat`: the task's budget (`budget` of specs/web-fetch.md#reformat-task). */
+export const DEFAULT_BUDGET_SECONDS = TASK_LIMITS.budget / 1000;
 /** `idle` and the most `reserve` may be (specs/web-fetch.md#timeout-and-cap), in ms. */
 export const STAGE_LIMITS = { idle: 10_000, reserve: 2_000 } as const;
 /** How long a stage whose signal fired waits for its work to stop before it settles regardless. */
@@ -74,12 +87,15 @@ export const WebFetchSchema = Type.Object({
   maxAgeHours: Type.Optional(
     Type.Number({ minimum: 0, description: "Freshness limit in hours; default 24" }),
   ),
-  reformat: Type.Optional(
-    Type.Boolean({
+  action: Type.Optional(
+    Type.Enum(["fetch", "reformat"], {
       description:
-        "Start or resume the reformat of the Markdown by the reformat model; default false",
+        "fetch (default), or reformat: fetch, then start, resume or join a background task in which the reformat model fixes the Markdown",
     }),
   ),
+  // specs/web-fetch.md#registration: removed parameters reach `execute` with any value, to be refused there.
+  reformat: Type.Optional(Type.Unknown({ description: 'Removed; pass action: "reformat"' })),
+  wait: Type.Optional(Type.Unknown({ description: "Removed; follow the task with the Task tool" })),
   cache: Type.Optional(
     Type.String({
       description:
@@ -89,7 +105,7 @@ export const WebFetchSchema = Type.Object({
   timeout: Type.Optional(
     Type.Number({
       exclusiveMinimum: 0,
-      description: `Seconds the call may take; default ${DEFAULT_TIMEOUT_SECONDS}`,
+      description: `Seconds the call may take, default ${DEFAULT_TIMEOUT_SECONDS}; for action reformat, the task's time budget, default ${DEFAULT_BUDGET_SECONDS}`,
     }),
   ),
 });
@@ -120,6 +136,11 @@ export interface WebFetchDetails {
   readonly length: number;
   readonly previewLength: number;
   readonly reformat: ReformatMeta | null;
+  /** The display path of `meta.json`. */
+  readonly metaPath: string;
+  readonly contentModel: string | null;
+  /** The task the call started or joined (specs/web-fetch.md#details). */
+  readonly task: { readonly taskId: string | null; readonly joined: boolean } | null;
   readonly file: StoredFileDetails | null;
   /** Milliseconds per name of the `Timings:` line (specs/web-fetch.md#details). */
   readonly timings: Readonly<Record<string, number>>;
@@ -134,8 +155,8 @@ export interface WebFetchProgress {
 
 export type ProgressUpdate = (update: AgentToolResult<WebFetchProgress>) => void;
 
-/** The durations of specs/web-fetch.md#test-seam's `limits` this module uses, in ms. */
-export interface WebFetchLimits {
+/** The durations of specs/web-fetch.md#test-seam's `limits`, in ms. */
+export interface WebFetchLimits extends TaskLimits {
   /** Replaces the default of the `timeout` parameter. */
   readonly deadline?: number;
   readonly idle?: number;
@@ -153,6 +174,8 @@ export interface WebFetchOptions {
   readonly limits?: WebFetchLimits;
   /** The stage whose work never ends and ignores its signal. */
   readonly stall?: Stage;
+  /** The host's event bus, for pi-dent's extension task API (specs/web-fetch.md#reuse). */
+  readonly events?: EventBus;
 }
 
 export interface CallContext {
@@ -163,13 +186,22 @@ export interface CallContext {
   readonly warn?: (message: string) => void;
   /** The update callback of specs/web-fetch.md#progress, when there is one. */
   readonly onUpdate?: ProgressUpdate | undefined;
+  readonly toolCallId?: string | undefined;
+  /** Sends a warning to the UI, when there is one (specs/web-fetch.md#reformat-progress). */
+  readonly notify?: ((message: string) => void) | undefined;
+  /** The extension instance's reformat state; a shared default when absent. */
+  readonly reformatInstance?: ReformatInstance | undefined;
 }
 
 export interface WebFetchParams {
   readonly url: string;
   readonly refresh?: boolean | undefined;
   readonly maxAgeHours?: number | undefined;
-  readonly reformat?: boolean | undefined;
+  readonly action?: string | undefined;
+  /** Removed (specs/web-fetch.md#registration): refused with any value. */
+  readonly reformat?: unknown;
+  /** Removed (specs/web-fetch.md#registration): refused with any value. */
+  readonly wait?: unknown;
   readonly cache?: string | undefined;
   readonly timeout?: number | undefined;
 }
@@ -382,20 +414,17 @@ function preview(content: string): string {
   return content.slice(0, end);
 }
 
-/** specs/web-fetch.md#result-text: the `Reformat:` state. */
-export function reformatState(meta: ReformatMeta | null): string {
-  if (meta === null) return "none";
-  const head = `${meta.model}: ${meta.reformatted} of ${meta.chunks} chunks reformatted`;
-  const kept = KEPT_REASONS.flatMap((reason) => {
-    const count = meta.kept[reason];
-    return count === undefined ? [] : [`${reason} ${count}`];
-  });
-  const total = meta.chunks - meta.reformatted;
-  return kept.length === 0 ? head : `${head}; ${total} kept: ${kept.join(", ")}`;
+/** specs/web-fetch.md#result-text: the `Reformat:` state of a call that started or joined `task`. */
+function taskState(task: TaskDetails, metaPath: string): string {
+  if (task.taskId === null) {
+    return `${task.model}: running in this process without a task row; its state is in ${metaPath}`;
+  }
+  return `${task.model}: task ${task.taskId} ${task.joined ? "joined" : "started"}`;
 }
 
 function resultText(
   details: WebFetchDetails,
+  state: string,
   underCwd: boolean,
   content: string,
   shown: string,
@@ -417,7 +446,7 @@ function resultText(
     `URL: ${details.finalUrl}`,
     `Fetched at: ${details.fetchedAt}`,
     `Length: ${content.length} characters`,
-    `Reformat: ${reformatState(details.reformat)}`,
+    `Reformat: ${state}`,
     `Timings: ${Object.entries(details.timings)
       .map(([name, ms]) => `${name} ${ms} ms`)
       .join(", ")}`,
@@ -505,9 +534,13 @@ async function fetchAndStore(
       extracted: previous.extracted,
       content: previous.content,
       meta,
+      fromFetch: true,
     });
     notices.push(...written.notices);
-    return { entry: { ...previous, meta }, status: "revalidated" };
+    return {
+      entry: { meta: written.meta, extracted: previous.extracted, content: written.content },
+      status: "revalidated",
+    };
   }
   const kind = contentKind(response.contentType, response.finalUrl);
   if (kind === "pdf" || kind === "binary") {
@@ -533,6 +566,7 @@ async function fetchAndStore(
       fileName,
       fileBytes: response.body.length,
       extractedSha256: sha256(markdown),
+      contentModel: null,
       reformat: null,
     };
     const stored = await writeStage(clock, location, paths, {
@@ -540,9 +574,13 @@ async function fetchAndStore(
       extracted: markdown,
       content: markdown,
       meta,
+      fromFetch: true,
     });
     notices.push(...stored.notices);
-    return { entry: { meta, extracted: markdown, content: markdown }, status: "fetched" };
+    return {
+      entry: { meta: stored.meta, extracted: markdown, content: stored.content },
+      status: "fetched",
+    };
   }
   const result = await clock.run("extract", { deadline: true }, (signal) =>
     extractStage(
@@ -571,16 +609,18 @@ async function fetchAndStore(
     fileName: null,
     fileBytes: null,
     extractedSha256: sha256(result.markdown),
+    contentModel: null,
     reformat: null,
   };
   const stored = await writeStage(clock, location, paths, {
     extracted: result.markdown,
     content: result.markdown,
     meta,
+    fromFetch: true,
   });
   notices.push(...stored.notices);
   return {
-    entry: { meta, extracted: result.markdown, content: result.markdown },
+    entry: { meta: stored.meta, extracted: result.markdown, content: stored.content },
     status: "fetched",
   };
 }
@@ -609,64 +649,53 @@ async function pdfMarkdown(
   return markdown;
 }
 
-/** specs/web-fetch.md#reformat-model, specs/web-fetch.md#reuse: the reformat of the served entry, or a skip notice. */
-async function applyReformat(
-  served: Entry,
-  config: WebConfig,
-  ctx: CallContext,
-  location: CacheLocation,
-  paths: EntryPaths,
-  notices: string[],
-  signal: AbortSignal | undefined,
-): Promise<Entry> {
-  const modelString = config.reformatModel;
-  if (modelString === undefined) {
-    notices.push("Reformat skipped: no reformat model is configured (web.reformatModel).");
-    return served;
+/** The default reformat state of the process, for calls given none (specs/web-fetch.md#chunks). */
+const sharedReformatInstance = createReformatInstance();
+
+/** specs/web-fetch.md#registration: the parameter checks, the removed parameters first. */
+function checkParams(params: WebFetchParams): {
+  action: "fetch" | "reformat";
+  maxAgeHours: number;
+} {
+  if (Object.hasOwn(params, "reformat")) {
+    throw new WebFetchError("input", 'WebFetch: reformat was removed; pass action: "reformat"');
   }
-  let resolved;
-  try {
-    resolved = resolveModelString(modelString, ctx.modelRegistry.getAll(), config.modelClasses);
-  } catch (error) {
-    notices.push(
-      `Reformat skipped: reformat model ${modelString} cannot be resolved: ${errorMessage(error)}.`,
+  if (Object.hasOwn(params, "wait")) {
+    throw new WebFetchError(
+      "input",
+      "WebFetch: wait was removed; follow the task with the Task tool",
     );
-    return served;
   }
-  if (!ctx.modelRegistry.hasConfiguredAuth(resolved.model)) {
-    notices.push(`Reformat skipped: reformat model ${modelString} has no configured auth.`);
-    return served;
+  const maxAgeHours = params.maxAgeHours ?? DEFAULT_MAX_AGE_HOURS;
+  if (!Number.isFinite(maxAgeHours) || maxAgeHours < 0) {
+    throw new WebFetchError("input", "WebFetch: maxAgeHours must be a number of 0 or more");
   }
-  const { meta } = served;
-  if (isReusable(meta.reformat, modelString, meta.extractedSha256)) return served;
-  const result = await reformat({
-    registry: ctx.modelRegistry,
-    model: resolved.model,
-    thinking: resolved.thinking,
-    modelString,
-    extracted: served.extracted,
-    extractedSha256: meta.extractedSha256,
-    previous: meta.reformat === null ? undefined : { meta: meta.reformat, content: served.content },
-    signal,
-  });
-  const next: Meta = { ...meta, reformat: result.meta };
-  const written = await writeEntryFiles(location, paths, {
-    extracted: served.extracted,
-    content: result.content,
-    meta: next,
-  });
-  notices.push(...written.notices);
-  return { meta: next, extracted: served.extracted, content: result.content };
+  const action = params.action ?? "fetch";
+  if (action !== "fetch" && action !== "reformat") {
+    throw new WebFetchError("input", 'WebFetch: action must be "fetch" or "reformat"');
+  }
+  return { action, maxAgeHours };
 }
 
-/** The call's timeout in ms (specs/web-fetch.md#tool, specs/web-fetch.md#timeout-and-cap). */
-function callTimeoutMs(params: WebFetchParams, limits: WebFetchLimits): number {
+/**
+ * The call's timeout and, for `reformat`, the task's budget, in ms (specs/web-fetch.md#registration,
+ * specs/web-fetch.md#timeout-and-cap, specs/web-fetch.md#reformat-task).
+ */
+function callTimes(
+  params: WebFetchParams,
+  action: "fetch" | "reformat",
+  limits: WebFetchLimits,
+): { deadlineMs: number; budgetMs: number } {
   const timeout = params.timeout;
-  if (timeout === undefined) return limits.deadline ?? DEFAULT_TIMEOUT_SECONDS * 1000;
-  if (!Number.isFinite(timeout) || timeout <= 0) {
+  if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) {
     throw new WebFetchError("input", "WebFetch: timeout must be a number above 0");
   }
-  return timeout * 1000;
+  const defaultDeadline = limits.deadline ?? DEFAULT_TIMEOUT_SECONDS * 1000;
+  const given = timeout === undefined ? undefined : timeout * 1000;
+  if (action === "reformat") {
+    return { deadlineMs: defaultDeadline, budgetMs: given ?? limits.budget ?? TASK_LIMITS.budget };
+  }
+  return { deadlineMs: given ?? defaultDeadline, budgetMs: 0 };
 }
 
 /** One call of the tool (specs/web-fetch.md#request, specs/web-fetch.md#cache, specs/web-fetch.md#content, specs/web-fetch.md#sanitizer, specs/web-fetch.md#reformat, specs/web-fetch.md#configuration, specs/web-fetch.md#result). */
@@ -678,12 +707,9 @@ export async function runWebFetch(
   options: WebFetchOptions = {},
 ): Promise<AgentToolResult<WebFetchDetails>> {
   const startedAt = performance.now();
-  const maxAgeHours = params.maxAgeHours ?? DEFAULT_MAX_AGE_HOURS;
-  if (!Number.isFinite(maxAgeHours) || maxAgeHours < 0) {
-    throw new WebFetchError("input", "WebFetch: maxAgeHours must be a number of 0 or more");
-  }
+  const { action, maxAgeHours } = checkParams(params);
   const limits = options.limits ?? {};
-  const deadline = callTimeoutMs(params, limits);
+  const { deadlineMs: deadline, budgetMs } = callTimes(params, action, limits);
   const url = validateUrl(params.url);
   const canonical = canonicalUrl(url);
   const clock = new CallClock({
@@ -699,7 +725,7 @@ export async function runWebFetch(
   const settled = new AbortController();
   try {
     return await boundTurns(settled.signal, () =>
-      runCall(params, ctx, config, clock, canonical, maxAgeHours, options),
+      runCall(params, ctx, config, clock, canonical, { action, maxAgeHours, budgetMs }, options),
     );
   } finally {
     settled.abort();
@@ -713,9 +739,10 @@ async function runCall(
   config: WebConfig | (() => WebConfig),
   clock: CallClock,
   canonical: string,
-  maxAgeHours: number,
+  call: { action: "fetch" | "reformat"; maxAgeHours: number; budgetMs: number },
   options: WebFetchOptions,
 ): Promise<AgentToolResult<WebFetchDetails>> {
+  const { maxAgeHours } = call;
   const notices: string[] = [];
   const cached = await clock.run("cache", { deadline: true, idle: true }, async () => {
     const webConfig = typeof config === "function" ? config() : config;
@@ -738,6 +765,7 @@ async function runCall(
   const entry = typeof read === "string" ? undefined : read;
 
   let served: Served;
+  let staleAfterTimeout = false;
   const age = entry === undefined ? Number.NaN : Date.now() - Date.parse(entry.meta.fetchedAt);
   if (entry !== undefined && params.refresh !== true && age < maxAgeHours * 3_600_000) {
     served = { entry, status: "cached" };
@@ -765,17 +793,34 @@ async function runCall(
         `Refetch failed (${error.message}); serving the copy fetched at ${entry.meta.fetchedAt}.`,
       );
       served = { entry, status: "stale" };
+      staleAfterTimeout = error instanceof WebFetchTimeoutError;
     }
   }
 
   let final = served.entry;
-  // specs/web-fetch.md#reformat-model: only a call whose `reformat` is `true` requests the reformat.
-  if (params.reformat === true) {
-    // Temporary deviation from specs/web-fetch.md#timeout-and-cap while the reformat is redesigned:
-    // the in-call reformat runs outside the deadline, ended only by the caller's abort signal.
-    final = await clock.run("reformat", { deadline: false }, (signal) =>
-      applyReformat(final, webConfig, ctx, location, paths, notices, signal),
-    );
+  let task: TaskDetails | null = null;
+  // specs/web-fetch.md#reformat-model: only `action` `reformat` requests the reformat.
+  if (call.action === "reformat") {
+    if (staleAfterTimeout) notices.push("Reformat skipped: the fetch timed out.");
+    else {
+      const started = await reformatStep(clock, {
+        entry: final,
+        paths,
+        location,
+        canonical,
+        config: webConfig,
+        registry: ctx.modelRegistry,
+        budgetMs: call.budgetMs,
+        limits: options.limits ?? {},
+        events: options.events,
+        toolCallId: ctx.toolCallId,
+        notify: ctx.notify,
+        instance: ctx.reformatInstance ?? sharedReformatInstance,
+      });
+      final = started.entry;
+      task = started.task;
+      notices.push(...started.notices);
+    }
   }
   const meta = final.meta;
   const storedFile =
@@ -791,6 +836,19 @@ async function runCall(
           };
         })();
   const shown = preview(final.content);
+  let state: string;
+  if (task === null) {
+    // specs/web-fetch.md#reuse: without a bus, a `running` state with no task of this process can be orphaned.
+    const orphaned = isOrphaned(
+      meta.reformat,
+      options.limits?.orphan ?? TASK_LIMITS.orphan,
+      runsInProcess(paths),
+    );
+    state = entryState(meta, orphaned);
+    if (meta.reformat !== null && (meta.reformat.state === "interrupted" || orphaned)) {
+      notices.push('Reformat was interrupted; call WebFetch with action "reformat" to resume it.');
+    }
+  } else state = taskState(task, paths.displayMeta);
   const details: WebFetchDetails = {
     status: served.status,
     path: paths.displayContent,
@@ -806,32 +864,74 @@ async function runCall(
     length: final.content.length,
     previewLength: shown.length,
     reformat: final.meta.reformat,
+    metaPath: paths.displayMeta,
+    contentModel: final.meta.contentModel ?? null,
+    task: task === null ? null : { taskId: task.taskId, joined: task.joined },
     file: storedFile,
     timings: clock.report(),
     notices,
   };
-  const text = resultText(details, paths.relativeContent !== undefined, final.content, shown);
+  const text = resultText(
+    details,
+    state,
+    paths.relativeContent !== undefined,
+    final.content,
+    shown,
+  );
   return { content: [{ type: "text", text }], details };
+}
+
+/**
+ * The `reformat` stage (specs/web-fetch.md#timeout-and-cap, specs/web-fetch.md#reformat-model): bounded
+ * by the deadline, which, once passed, skips the reformat instead of failing the call.
+ */
+async function reformatStep(
+  clock: CallClock,
+  input: Omit<StageInput, "signal">,
+): Promise<StageOutcome> {
+  try {
+    return await clock.run("reformat", { deadline: true }, (signal) =>
+      reformatStage({ ...input, signal }),
+    );
+  } catch (error) {
+    if (!(error instanceof WebFetchTimeoutError)) throw error;
+    const seconds = /after (\S+) s/.exec(error.message)?.[1] ?? (clock.elapsed() / 1000).toFixed(1);
+    return {
+      entry: input.entry,
+      notices: [`Reformat skipped: timed out in reformat after ${seconds} s.`],
+      task: null,
+    };
+  }
 }
 
 function isDetails(value: unknown): value is WebFetchDetails {
   return isRecord(value) && typeof value.status === "string" && typeof value.path === "string";
 }
 
+/** The tool, and the abort of its standalone reformat tasks at `session_shutdown` (specs/web-fetch.md#reformat-task). */
+export interface WebFetchTool extends ToolDefinition<
+  typeof WebFetchSchema,
+  WebFetchDetails | WebFetchProgress
+> {
+  shutdown(): Promise<void>;
+}
+
 /** Builds the tool (specs/web-fetch.md#test-seam); `config` returns the configuration read per specs/web-fetch.md#configuration. */
 export function createWebFetchTool(
   config: () => WebConfig,
   options: WebFetchOptions = {},
-): ToolDefinition<typeof WebFetchSchema, WebFetchDetails | WebFetchProgress> {
+): WebFetchTool {
   // specs/web-fetch.md#cache-location: each distinct warning is reported once per extension instance.
   const warned = new Set<string>();
+  const reformatInstance = createReformatInstance();
   return {
+    shutdown: () => reformatInstance.shutdown(),
     name: "WebFetch",
     label: "Web Fetch",
     description: WEBFETCH_DESCRIPTION,
     promptSnippet: "Fetch a web page as Markdown, cached in the working folder",
     parameters: WebFetchSchema,
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
       const warn = (message: string): void => {
         if (!ctx.hasUI || warned.has(message)) return;
         warned.add(message);
@@ -843,6 +943,9 @@ export function createWebFetchTool(
         sessionManager: ctx.sessionManager,
         warn,
         onUpdate,
+        toolCallId,
+        notify: ctx.hasUI ? (message) => ctx.ui.notify(message, "warning") : undefined,
+        reformatInstance,
       };
       // specs/web-fetch.md#timeout-and-cap: the configuration is read in the `cache` stage.
       return runWebFetch(params, call, config, signal, options);

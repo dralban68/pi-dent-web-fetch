@@ -13,8 +13,6 @@ import type {
 import piDentWebFetch from "../index.ts";
 import { layerPaths, loadWebConfig } from "../lib/config.ts";
 import { resolveModelString } from "../lib/model.ts";
-import { reformat } from "../lib/reformat.ts";
-import { stubRegistry } from "./helpers.ts";
 
 const { global: GLOBAL, project: PROJECT } = layerPaths("/work", "/home/u");
 
@@ -45,7 +43,7 @@ test("8 web.reformat of any value is reported once, ignored, and no unknown key"
   assert.deepEqual(config, {
     reformatModel: "a/b",
     diagnostics: [
-      `${GLOBAL}: web.reformat is no longer read; the reformat runs only when a call passes reformat: true`,
+      `${GLOBAL}: web.reformat is no longer read; the reformat runs only when a call passes action: "reformat"`,
     ],
   });
 });
@@ -56,7 +54,7 @@ test("8 reports each invalid value once, naming its layer, and ignores it", () =
   });
   assert.equal(config.reformatModel, undefined);
   assert.deepEqual(config.diagnostics, [
-    `${GLOBAL}: web.reformat is no longer read; the reformat runs only when a call passes reformat: true`,
+    `${GLOBAL}: web.reformat is no longer read; the reformat runs only when a call passes action: "reformat"`,
     `${GLOBAL}: web.reformatModel must be a non-empty string`,
     `${GLOBAL}: web has unknown keys another, extra`,
   ]);
@@ -112,51 +110,11 @@ test("7.1 resolves a class, lets its suffix override the mapping, and falls back
   );
 });
 
-test("7.4 a completion that passes its time limit is kept as timed out", async () => {
-  const stub = stubRegistry(() => ({ text: "never" }));
-  const hanging = {
-    ...stub.registry,
-    streamSimple: () => ({ result: () => new Promise(() => {}) }),
-  } as unknown as typeof stub.registry;
-  const model = { provider: "stub", id: "fast", maxTokens: 8000, reasoning: false } as never;
-  const result = await reformat({
-    registry: hanging,
-    model,
-    thinking: undefined,
-    modelString: "stub/fast",
-    extracted: "Some text\n",
-    extractedSha256: "x",
-    timeoutMs: 20,
-  });
-  assert.deepEqual(result.meta.kept, { "timed out": 1 });
-  assert.equal(result.content, "Some text\n");
-});
-
-test("7.4 cancelling during a reformat is a cancelled error", async () => {
-  const controller = new AbortController();
-  const stub = stubRegistry(() => {
-    controller.abort();
-    return { text: "x" };
-  });
-  const model = { provider: "stub", id: "fast", maxTokens: 8000, reasoning: false } as never;
-  await assert.rejects(
-    reformat({
-      registry: stub.registry,
-      model,
-      thinking: undefined,
-      modelString: "stub/fast",
-      extracted: "Text\n",
-      extractedSha256: "x",
-      signal: controller.signal,
-    }),
-    { message: "WebFetch: cancelled" },
-  );
-});
-
 test("2.1 the extension registers WebFetch, and reports configuration diagnostics once as warnings", async () => {
   const tools: ToolDefinition[] = [];
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   const pi = {
+    events: { emit: () => {}, on: () => () => {} },
     registerTool: (tool: ToolDefinition) => tools.push(tool),
     on: (event: string, handler: (event: unknown, ctx: unknown) => void) =>
       handlers.set(event, handler),
@@ -182,7 +140,7 @@ test("2.1 the extension registers WebFetch, and reports configuration diagnostic
     handlers.get("session_start")?.({ type: "session_start" }, ctx);
     handlers.get("session_start")?.({ type: "session_start" }, ctx);
     assert.deepEqual(notified, [
-      `warning: pi-dent-web-fetch: ${join(process.cwd(), ".pi", "pi-dent", "pi-dent.conf")}: web.reformat is no longer read; the reformat runs only when a call passes reformat: true`,
+      `warning: pi-dent-web-fetch: ${join(process.cwd(), ".pi", "pi-dent", "pi-dent.conf")}: web.reformat is no longer read; the reformat runs only when a call passes action: "reformat"`,
     ]);
   } finally {
     process.chdir(saved);

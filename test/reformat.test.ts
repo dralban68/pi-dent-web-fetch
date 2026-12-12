@@ -7,8 +7,18 @@ import { test } from "node:test";
 
 import type { WebConfig } from "../lib/config.ts";
 import { checkChunk, reduce } from "../lib/reduce.ts";
-import { chunkBudget, chunks } from "../lib/reformat.ts";
-import { call, html, resultText, startServer, stubRegistry, tempDir, text } from "./helpers.ts";
+import { chunkBudget, chunks, completeChunk } from "../lib/reformat.ts";
+import { createReformatInstance } from "../lib/reformat-task.ts";
+import {
+  call,
+  html,
+  resultText,
+  startServer,
+  stubRegistry,
+  tempDir,
+  text,
+  type StubReply,
+} from "./helpers.ts";
 
 const CONFIG: WebConfig = { reformatModel: "stub/fast", diagnostics: [] };
 
@@ -122,13 +132,19 @@ test("7.3 chunks pack blocks within the budget and keep a fence in one block", (
   assert.deepEqual(chunks("x".repeat(20), 12), [{ text: "x".repeat(20), tooLong: true }]);
 });
 
+/** The entry's `meta.json`. */
+async function readMeta(cwd: string, path: string) {
+  return JSON.parse(await readFile(join(cwd, path, "..", "meta.json"), "utf8"));
+}
+
+/**
+ * Serves `body` and calls with `action` `reformat`, standalone, then waits for the task to settle
+ * (specs/web-fetch.md#tests): the entry's reformat, `content.md` and the prompts.
+ */
 async function fetchMarkdown(
   t: Parameters<typeof tempDir>[0],
   body: string,
-  reply: (
-    prompt: string,
-    index: number,
-  ) => { text?: string; stopReason?: string; throws?: boolean },
+  reply: (prompt: string, index: number) => StubReply,
   config: WebConfig = CONFIG,
   maxTokens = 8000,
 ) {
@@ -136,32 +152,34 @@ async function fetchMarkdown(
   const cwd = await tempDir(t);
   server.route("/doc", text(body));
   const stub = stubRegistry(reply, [{ provider: "stub", id: "fast", maxTokens, reasoning: false }]);
-  // specs/web-fetch.md#reformat-model: only the call's `reformat` parameter requests the reformat.
-  const run = (extra: { reformat?: boolean } = {}) =>
-    call(
-      cwd,
-      { url: `${server.origin}/doc`, reformat: true, ...extra },
-      { config, registry: stub.registry },
-    );
-  const result = await run();
-  const content = await readFile(join(cwd, result.details.path), "utf8");
-  return { result, content, prompts: stub.prompts, run, cwd };
+  const instance = createReformatInstance();
+  const url = `${server.origin}/doc`;
+  const run = async (action: "fetch" | "reformat" = "reformat") => {
+    const result = await call(cwd, { url, action }, { config, registry: stub.registry, instance });
+    await instance.idle();
+    const meta = await readMeta(cwd, result.details.path);
+    const content = await readFile(join(cwd, result.details.path), "utf8");
+    // A call with `action` `fetch` shows the settled state (specs/web-fetch.md#result-text).
+    const shown = await call(cwd, { url }, { config, registry: stub.registry, instance });
+    return { result, meta, reformat: meta.reformat, content, shown };
+  };
+  const first = await run();
+  return { ...first, prompts: stub.prompts, run, cwd };
 }
 
 const SOURCE = "Title\n\nsome text that\nwraps badly\n\n- one\n- two\n";
 const VALID = "# Title\n\nsome text that wraps badly\n\n- one\n- two";
 
+// specs/web-fetch.md#reformat-task: step 3 writes content.md and keeps the extraction in extracted.md.
 test("7 a valid reformat is accepted and stored in content.md, extracted.md unchanged", async (t) => {
-  const { result, content, cwd } = await fetchMarkdown(t, SOURCE, () => ({ text: VALID }));
+  const { shown, content, cwd, meta } = await fetchMarkdown(t, SOURCE, () => ({ text: VALID }));
   assert.equal(content, `${VALID}\n`);
-  assert.equal(await readFile(join(cwd, result.details.extractedPath), "utf8"), SOURCE);
-  assert.equal(result.details.reformat?.reformatted, 1);
-  assert.ok(resultText(result).includes("Reformat: stub/fast: 1 of 1 chunks reformatted\n"));
-  const meta = JSON.parse(
-    await readFile(join(cwd, result.details.path, "..", "meta.json"), "utf8"),
-  );
+  assert.equal(await readFile(join(cwd, shown.details.extractedPath), "utf8"), SOURCE);
+  assert.ok(resultText(shown).includes("Reformat: stub/fast: 1 of 1 chunks reformatted\n"));
   assert.equal(meta.reformat.model, "stub/fast");
+  assert.equal(meta.reformat.state, "done");
   assert.equal(meta.reformat.sourceSha256, meta.extractedSha256);
+  assert.equal(meta.contentModel, "stub/fast");
 });
 
 for (const [name, output, reason] of [
@@ -170,54 +188,60 @@ for (const [name, output, reason] of [
   ["reworded", "# Title\n\nsome words that wrap badly\n\n- one\n- two", "text changed"],
   ["empty", "", "empty output"],
 ] as const) {
+  // specs/web-fetch.md#kept-chunks
   test(`7.6 ${name} output is rejected and the chunk kept: ${reason}`, async (t) => {
-    const { result, content } = await fetchMarkdown(t, SOURCE, () => ({ text: output }));
+    const { shown, content, reformat } = await fetchMarkdown(t, SOURCE, () => ({ text: output }));
     assert.equal(content, SOURCE);
-    assert.deepEqual(result.details.reformat?.kept, { [reason]: 1 });
+    assert.deepEqual(reformat.kept, { [reason]: 1 });
     assert.ok(
-      resultText(result).includes(
+      resultText(shown).includes(
         `Reformat: stub/fast: 0 of 1 chunks reformatted; 1 kept: ${reason} 1`,
       ),
     );
   });
 }
 
+// specs/web-fetch.md#kept-chunks
 test("7.6 a changed URL is rejected with links changed", async (t) => {
-  const { result } = await fetchMarkdown(t, "See [a](https://a.example/).\n", () => ({
+  const { reformat } = await fetchMarkdown(t, "See [a](https://a.example/).\n", () => ({
     text: "See [a](https://b.example/).",
   }));
-  assert.deepEqual(result.details.reformat?.kept, { "links changed": 1 });
+  assert.deepEqual(reformat.kept, { "links changed": 1 });
 });
 
+// specs/web-fetch.md#kept-chunks
 test("7.6 a changed code line is rejected with code changed", async (t) => {
-  const { result } = await fetchMarkdown(t, "Code:\n\n```\nlet a = 1;\n```\n", () => ({
+  const { reformat } = await fetchMarkdown(t, "Code:\n\n```\nlet a = 1;\n```\n", () => ({
     text: "Code:\n\n```js\nlet a = 2;\n```",
   }));
-  assert.deepEqual(result.details.reformat?.kept, { "code changed": 1 });
+  assert.deepEqual(reformat.kept, { "code changed": 1 });
 });
 
+// specs/web-fetch.md#exact-content-check
 test("7.5 a valid new fence is accepted; one that changes its text, or a removed fence, is rejected", async (t) => {
   const valid = await fetchMarkdown(t, "Install:\nnpm i x\n", () => ({
     text: "Install:\n\n```sh\nnpm i x\n```",
   }));
-  assert.equal(valid.result.details.reformat?.reformatted, 1);
+  assert.equal(valid.reformat.reformatted, 1);
   const changed = await fetchMarkdown(t, "Install:\nnpm i x\n", () => ({
     text: "Install:\n\n```sh\nnpm install x\n```",
   }));
-  assert.deepEqual(changed.result.details.reformat?.kept, { "code changed": 1 });
+  assert.deepEqual(changed.reformat.kept, { "code changed": 1 });
   const removed = await fetchMarkdown(t, "Run:\n\n```\nmake\n```\n", () => ({
     text: "Run:\n\nmake",
   }));
-  assert.deepEqual(removed.result.details.reformat?.kept, { "code changed": 1 });
+  assert.deepEqual(removed.reformat.kept, { "code changed": 1 });
 });
 
+// specs/web-fetch.md#completion
 test("7.4 the output's wrapping markdown fence is removed and its text cleaned before the check", async (t) => {
-  const { result } = await fetchMarkdown(t, SOURCE, () => ({
+  const { reformat } = await fetchMarkdown(t, SOURCE, () => ({
     text: `\`\`\`markdown\n${VALID.replace("one", "o\u200Bne")}\n\`\`\`\n`,
   }));
-  assert.equal(result.details.reformat?.reformatted, 1);
+  assert.equal(reformat.reformatted, 1);
 });
 
+// specs/web-fetch.md#exact-content-check, specs/web-fetch.md#conversion
 test("7.5 a table from conversion is reformatted and accepted", async (t) => {
   const server = await startServer(t);
   const cwd = await tempDir(t);
@@ -233,22 +257,26 @@ test("7.5 a table from conversion is reformatted and accepted", async (t) => {
       "| Name  | Size |\n|:------|-----:|\n| alpha |    1 |",
     ),
   }));
+  const instance = createReformatInstance();
   const result = await call(
     cwd,
-    { url: `${server.origin}/t`, reformat: true },
-    { config: CONFIG, registry: stub.registry },
+    { url: `${server.origin}/t`, action: "reformat" },
+    { config: CONFIG, registry: stub.registry, instance },
   );
+  await instance.idle();
   assert.ok(stub.prompts[0]?.includes("| Name | Size |"));
-  assert.equal(result.details.reformat?.reformatted, 1);
+  assert.equal((await readMeta(cwd, result.details.path)).reformat.reformatted, 1);
   assert.ok((await readFile(join(cwd, result.details.path), "utf8")).includes("|:------|-----:|"));
 });
 
+// specs/web-fetch.md#reformat-model
 test("7.1 without a reformat model the content is served unreformatted, with a notice", async (t) => {
-  const { result, prompts } = await fetchMarkdown(t, SOURCE, () => ({ text: VALID }), {
+  const { result, prompts, reformat } = await fetchMarkdown(t, SOURCE, () => ({ text: VALID }), {
     diagnostics: [],
   });
   assert.equal(prompts.length, 0);
-  assert.equal(result.details.reformat, null);
+  assert.equal(reformat, null);
+  assert.equal(result.details.task, null);
   assert.ok(
     result.details.notices.includes(
       "Reformat skipped: no reformat model is configured (web.reformatModel).",
@@ -256,13 +284,15 @@ test("7.1 without a reformat model the content is served unreformatted, with a n
   );
 });
 
-test("7.1 an unresolvable model or one without auth is skipped, with a notice", async (t) => {
+// specs/web-fetch.md#reformat-model
+test("7.1 an unresolvable model, one without auth, or an empty page is skipped, with a notice", async (t) => {
   const server = await startServer(t);
   const cwd = await tempDir(t);
   server.route("/", text(SOURCE));
+  server.route("/empty", text(""));
   const missing = await call(
     cwd,
-    { url: `${server.origin}/`, reformat: true },
+    { url: `${server.origin}/`, action: "reformat" },
     { config: { ...CONFIG, reformatModel: "nope/none" } },
   );
   assert.match(
@@ -272,7 +302,7 @@ test("7.1 an unresolvable model or one without auth is skipped, with a notice", 
   const noAuth = stubRegistry(() => ({ text: VALID }), undefined, false);
   const locked = await call(
     cwd,
-    { url: `${server.origin}/`, reformat: true },
+    { url: `${server.origin}/`, action: "reformat" },
     { config: CONFIG, registry: noAuth.registry },
   );
   assert.ok(
@@ -281,10 +311,18 @@ test("7.1 an unresolvable model or one without auth is skipped, with a notice", 
     ),
   );
   assert.equal(noAuth.prompts.length, 0);
+  const stub = stubRegistry(() => ({ text: VALID }));
+  const empty = await call(
+    cwd,
+    { url: `${server.origin}/empty`, action: "reformat" },
+    { config: CONFIG, registry: stub.registry },
+  );
+  assert.ok(empty.details.notices.includes("Reformat skipped: the page has no text."));
+  assert.equal(stub.prompts.length, 0);
 });
 
 // specs/web-fetch.md#reformat-model: `web.reformatModel` names the model and requests nothing.
-test("7.1 a model class resolves through modelClasses; only reformat: true requests the reformat", async (t) => {
+test("7.1 a model class resolves through modelClasses; only action reformat requests the reformat", async (t) => {
   const config: WebConfig = {
     reformatModel: "fast:off",
     modelClasses: { fast: "stub/fast" },
@@ -293,57 +331,60 @@ test("7.1 a model class resolves through modelClasses; only reformat: true reque
   const server = await startServer(t);
   server.route("/", text(SOURCE));
   const url = `${server.origin}/`;
-  const start = stubRegistry(() => ({ text: VALID }));
-  const plain = await call(await tempDir(t), { url }, { config, registry: start.registry });
+  const stub = stubRegistry(() => ({ text: VALID }));
+  const plain = await call(await tempDir(t), { url }, { config, registry: stub.registry });
   assert.equal(plain.details.reformat, null);
-  assert.equal(start.prompts.length, 0);
+  assert.equal(stub.prompts.length, 0);
   assert.ok(
     !plain.details.notices.some((notice) => notice.startsWith("Reformat skipped")),
     "no skip notice for a call that requests no reformat",
   );
-  const refused = stubRegistry(() => ({ text: VALID }));
-  const off = await call(
-    await tempDir(t),
-    { url, reformat: false },
-    { config, registry: refused.registry },
-  );
-  assert.equal(off.details.reformat, null);
-  assert.equal(refused.prompts.length, 0);
+  const instance = createReformatInstance();
+  const cwd = await tempDir(t);
   const on = await call(
-    await tempDir(t),
-    { url, reformat: true },
-    { config, registry: refused.registry },
+    cwd,
+    { url, action: "reformat" },
+    { config, registry: stub.registry, instance },
   );
-  assert.equal(on.details.reformat?.model, "fast:off");
-  assert.equal(on.details.reformat?.reformatted, 1);
+  await instance.idle();
+  const meta = await readMeta(cwd, on.details.path);
+  assert.equal(meta.reformat.model, "fast:off");
+  assert.equal(meta.reformat.reformatted, 1);
 });
 
+// specs/web-fetch.md#reuse: case 1.
 test("7.2 a cached reformat by the same model is reused with no completion", async (t) => {
   const { prompts, run } = await fetchMarkdown(t, SOURCE, () => ({ text: VALID }));
   const again = await run();
-  assert.equal(again.details.status, "cached");
+  assert.equal(again.result.details.status, "cached");
+  assert.equal(again.result.details.task, null);
   assert.equal(prompts.length, 1);
-  assert.equal(again.details.reformat?.reformatted, 1);
+  assert.ok(resultText(again.result).includes("Reformat: stub/fast: 1 of 1 chunks reformatted\n"));
 });
 
+// specs/web-fetch.md#reformat-model: the stage runs on the entry the call serves, with any status.
 test("7.2 an unreformatted entry is reformatted from its extraction without refetching", async (t) => {
   const server = await startServer(t);
   const cwd = await tempDir(t);
   server.route("/doc", text(SOURCE));
   const stub = stubRegistry(() => ({ text: VALID }));
-  const options = { config: CONFIG, registry: stub.registry };
+  const instance = createReformatInstance();
+  const options = { config: CONFIG, registry: stub.registry, instance };
   const plain = await call(cwd, { url: `${server.origin}/doc` }, options);
   assert.equal(plain.details.reformat, null);
   assert.equal(stub.prompts.length, 0);
-  const later = await call(cwd, { url: `${server.origin}/doc`, reformat: true }, options);
+  const later = await call(cwd, { url: `${server.origin}/doc`, action: "reformat" }, options);
   assert.equal(later.details.status, "cached");
-  assert.equal(later.details.reformat?.reformatted, 1);
+  await instance.idle();
+  assert.equal((await readMeta(cwd, later.details.path)).reformat.reformatted, 1);
+  assert.equal(server.requests.length, 1);
 });
 
+// specs/web-fetch.md#reuse: a retry sends only the chunks lost to model error or timed out.
 test("7.2 a retry sends only the chunks lost to model error or timed out", async (t) => {
   const body = `${"a".repeat(60)}\n\n${"b".repeat(60)}\n\n${"c".repeat(60)}\n`;
   let attempt = 0;
-  const { result, prompts, run, cwd } = await fetchMarkdown(
+  const { reformat, prompts, run, cwd } = await fetchMarkdown(
     t,
     body,
     (prompt) => {
@@ -356,25 +397,27 @@ test("7.2 a retry sends only the chunks lost to model error or timed out", async
     40,
   );
   assert.equal(prompts.length, 3);
-  assert.deepEqual(result.details.reformat?.kept, { "model error": 1, "text changed": 1 });
+  assert.deepEqual(reformat.kept, { "model error": 1, "text changed": 1 });
   attempt = 1;
   const retried = await run();
   assert.deepEqual(prompts.slice(3), ["b".repeat(60)]);
-  assert.equal(retried.details.reformat?.reformatted, 2);
-  assert.deepEqual(retried.details.reformat?.kept, { "text changed": 1 });
-  const content = await readFile(join(cwd, retried.details.path), "utf8");
+  assert.equal(retried.reformat.reformatted, 2);
+  assert.deepEqual(retried.reformat.kept, { "text changed": 1 });
+  const content = await readFile(join(cwd, retried.result.details.path), "utf8");
   assert.equal(content, `_${"a".repeat(60)}_\n\n**${"b".repeat(60)}**\n\n${"c".repeat(60)}\n`);
 });
 
+// specs/web-fetch.md#kept-chunks
 test("7.6 a truncated or failed completion keeps the chunk", async (t) => {
   const truncated = await fetchMarkdown(t, SOURCE, () => ({ text: VALID, stopReason: "length" }));
-  assert.deepEqual(truncated.result.details.reformat?.kept, { truncated: 1 });
+  assert.deepEqual(truncated.reformat.kept, { truncated: 1 });
   const failed = await fetchMarkdown(t, SOURCE, () => ({ text: VALID, stopReason: "error" }));
-  assert.deepEqual(failed.result.details.reformat?.kept, { "model error": 1 });
+  assert.deepEqual(failed.reformat.kept, { "model error": 1 });
 });
 
+// specs/web-fetch.md#chunks
 test("7.3 a block longer than the budget is kept unsent as too long", async (t) => {
-  const { result, prompts } = await fetchMarkdown(
+  const { reformat, prompts } = await fetchMarkdown(
     t,
     `${"z".repeat(100)}\n`,
     () => ({ text: "x" }),
@@ -382,5 +425,31 @@ test("7.3 a block longer than the budget is kept unsent as too long", async (t) 
     10,
   );
   assert.equal(prompts.length, 0);
-  assert.deepEqual(result.details.reformat?.kept, { "too long": 1 });
+  assert.deepEqual(reformat.kept, { "too long": 1 });
+  assert.equal(reformat.state, "done");
+});
+
+const MODEL = { provider: "stub", id: "fast", maxTokens: 8000, thinking: undefined };
+
+// specs/web-fetch.md#completion: the `chunk` limit.
+test("7.4 a completion that passes its time limit is kept as timed out", async () => {
+  const stub = stubRegistry(() => ({ hang: true }));
+  const outcome = await completeChunk(
+    stub.registry,
+    MODEL,
+    "Some text",
+    new AbortController().signal,
+    20,
+  );
+  assert.deepEqual(outcome, { reason: "timed out" });
+});
+
+// specs/web-fetch.md#reformat-task: a stopped task's completion settles no chunk.
+test("7.4 a completion stopped by its task settles nothing", async () => {
+  const stop = new AbortController();
+  const stub = stubRegistry(() => {
+    stop.abort();
+    return { hang: true };
+  });
+  assert.equal(await completeChunk(stub.registry, MODEL, "Text", stop.signal, 60_000), "stopped");
 });

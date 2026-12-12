@@ -17,7 +17,9 @@ export default function piDentWebFetch(pi: ExtensionAPI): void {
     return config;
   };
 
-  pi.registerTool(createWebFetchTool(load));
+  // specs/web-fetch.md#test-seam: the host's event bus, and no other option.
+  const tool = createWebFetchTool(load, { events: pi.events });
+  pi.registerTool(tool);
 
   pi.on("session_start", (_event, ctx) => {
     if (config !== undefined) return;
@@ -26,4 +28,7 @@ export default function piDentWebFetch(pi: ExtensionAPI): void {
     for (const message of loaded.diagnostics)
       ctx.ui.notify(`pi-dent-web-fetch: ${message}`, "warning");
   });
+
+  // specs/web-fetch.md#reformat-task: standalone tasks are aborted and record `interrupted`.
+  pi.on("session_shutdown", () => tool.shutdown());
 }

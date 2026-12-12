@@ -185,7 +185,7 @@ export function resolveConfig(layers: {
   // specs/web-fetch.md#configuration: web.reformat is a key of earlier versions; with any value it is reported and ignored.
   if (Object.hasOwn(web, "reformat")) {
     diagnostics.push(
-      `${ownerOf([ROOT_KEY, "reformat"])}: web.reformat is no longer read; the reformat runs only when a call passes reformat: true`,
+      `${ownerOf([ROOT_KEY, "reformat"])}: web.reformat is no longer read; the reformat runs only when a call passes action: "reformat"`,
     );
   }
   let model: { reformatModel?: string } = {};

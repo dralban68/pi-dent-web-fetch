@@ -122,6 +122,7 @@ test("4.2 an unreformatted entry holds content.md and meta.json with every field
   assert.deepEqual(Object.keys(meta).toSorted(), [
     "bytes",
     "canonicalUrl",
+    "contentModel",
     "contentSha256",
     "contentType",
     "etag",
@@ -145,6 +146,7 @@ test("4.2 an unreformatted entry holds content.md and meta.json with every field
   assert.equal(meta.contentType, "text/html; charset=utf-8");
   assert.equal(meta.title, "Doc");
   assert.equal(meta.reformat, null);
+  assert.equal(meta.contentModel, null);
   assert.match(String(meta.fetchedAt), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
   assert.equal(sha256(await readFile(join(dir, "content.md"), "utf8")), meta.contentSha256);
   assert.equal(meta.extractedSha256, meta.contentSha256);
