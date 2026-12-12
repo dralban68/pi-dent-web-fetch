@@ -38,7 +38,7 @@ cannot steer the agent into the local network.
   message announces its end.
 - **Limits:** 30 s per call for fetch and extraction, 20 s of it for the fetch, 10 s without
   progress in a network step; a call that passes one fails with an error naming the stage, or
-  serves the old copy as `stale`. A page whose extraction takes too long is served as plain text
+  serves the old copy as `stale`. A new page whose extraction takes too long is served as plain text
   without structure, and the result says so. 10 MiB for text bodies, 50 MiB for stored files; 100
   PDF pages; 32 reformat chunks of 60 s each.
 - **Visibility:** progress updates per stage; the result gives the stage timings and names every

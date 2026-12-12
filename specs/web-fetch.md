@@ -84,7 +84,8 @@ A key of `limits` replaces the duration this spec names with that key in code fo
 `fetch`, `idle` and `reserve` ([deadline, cancellation and size cap](#timeout-and-cap)), `chunk`
 ([completion](#completion)), `heartbeat` ([task](#reformat-task)) and `orphan`
 ([reuse and resume](#reuse)). With `stall`, the work of the named stage never ends and ignores its
-signal; for `extract`, that work is the worker's ([extraction worker](#extraction-worker)).
+signal; for `extract`, that work is the extraction in its worker, not the fallback
+([extraction worker](#extraction-worker)).
 
 An address in `allowedAddresses`, compared after normalisation to its canonical text form, is
 exempt from [address guard](#address-guard). `env`, `homeDir` and `tmpDir` are the environment, home folder and
@@ -207,8 +208,8 @@ an unencoded one.
 A stage that passes a bound fails the call with the tool error
 `WebFetch: timed out in <stage> after <seconds> s: <canonical URL>`, `<seconds>` being the time
 since `execute` was called, rounded to one decimal place, and [stale copy](#stale-copy) applies.
-Three outcomes differ: a worker stopped at its bound leaves the call going on
-([extraction worker](#extraction-worker), [PDF](#pdf)); a cut `write` serves no stale copy
+Three outcomes differ: [extraction worker](#extraction-worker) and [PDF](#pdf) state that of a
+worker stopped at its bound; a cut `write` serves no stale copy
 ([writing](#writing)); and a `reformat` stage that passes the deadline does not fail the call
 ([request and model](#reformat-model)).
 
@@ -330,25 +331,26 @@ The entry holds these files, the first three in UTF-8:
 - the stored file (`file.<ext>`, raw bytes) when the entry stores one ([stored files](#stored-files), [PDF](#pdf)).
 - `reformat/<n>.json`: the chunk files of a reformat task ([task](#reformat-task)).
 
-| Field             | Type           | Value                                                                                                          |
-| ----------------- | -------------- | -------------------------------------------------------------------------------------------------------------- |
-| `url`             | string         | `url` as given by the caller                                                                                   |
-| `canonicalUrl`    | string         | [canonical URL](#canonical-url)                                                                                |
-| `finalUrl`        | string         | [redirects](#redirects)                                                                                        |
-| `fetchedAt`       | string         | Time of the last successful fetch or revalidation, ISO 8601 UTC with milliseconds (`YYYY-MM-DDTHH:mm:ss.sssZ`) |
-| `status`          | number         | Final HTTP status of the fetch that produced the extraction                                                    |
-| `contentType`     | string         | That response's `Content-Type` value as received                                                               |
-| `etag`            | string or null | That response's `ETag`                                                                                         |
-| `lastModified`    | string or null | That response's `Last-Modified`                                                                                |
-| `title`           | string or null | [title](#title)                                                                                                |
-| `bytes`           | number         | Body size per [deadline, cancellation and size cap](#timeout-and-cap)                                          |
-| `fileName`        | string or null | The stored file's name (`file.<ext>`, [stored files](#stored-files)), null when the entry stores no file       |
-| `fileBytes`       | number or null | The stored file's size in bytes, null when the entry stores no file                                            |
-| `extractedSha256` | string         | SHA-256 of the extraction, 64 lowercase hexadecimal digits                                                     |
-| `contentSha256`   | string         | SHA-256 of `content.md`, in the same form                                                                      |
-| `fileSha256`      | string or null | SHA-256 of the stored file, in the same form, null when the entry stores no file                               |
-| `plainText`       | boolean        | `true` when the extraction is the plain-text fallback ([extraction worker](#extraction-worker))                |
-| `reformat`        | object or null | null when no reformat task has started on this extraction; else the object below                               |
+| Field             | Type           | Value                                                                                                           |
+| ----------------- | -------------- | --------------------------------------------------------------------------------------------------------------- |
+| `url`             | string         | `url` as given by the caller                                                                                    |
+| `canonicalUrl`    | string         | [canonical URL](#canonical-url)                                                                                 |
+| `finalUrl`        | string         | [redirects](#redirects)                                                                                         |
+| `fetchedAt`       | string         | Time of the last successful fetch or revalidation, ISO 8601 UTC with milliseconds (`YYYY-MM-DDTHH:mm:ss.sssZ`)  |
+| `status`          | number         | Final HTTP status of the fetch that produced the extraction                                                     |
+| `contentType`     | string         | That response's `Content-Type` value as received                                                                |
+| `etag`            | string or null | That response's `ETag`                                                                                          |
+| `lastModified`    | string or null | That response's `Last-Modified`                                                                                 |
+| `title`           | string or null | [title](#title)                                                                                                 |
+| `bytes`           | number         | Body size per [deadline, cancellation and size cap](#timeout-and-cap)                                           |
+| `fileName`        | string or null | The stored file's name (`file.<ext>`, [stored files](#stored-files)), null when the entry stores no file        |
+| `fileBytes`       | number or null | The stored file's size in bytes, null when the entry stores no file                                             |
+| `extractedSha256` | string         | SHA-256 of the extraction, 64 lowercase hexadecimal digits                                                      |
+| `contentSha256`   | string         | SHA-256 of `content.md`, in the same form                                                                       |
+| `fileSha256`      | string or null | SHA-256 of the stored file, in the same form, null when the entry stores no file                                |
+| `plainText`       | boolean        | `true` when the extraction is the fallback of [extraction worker](#extraction-worker)                           |
+| `contentModel`    | string or null | The reformat model string of the task whose output `content.md` holds; null when `content.md` is the extraction |
+| `reformat`        | object or null | null when no reformat task has started on this extraction; else the object below                                |
 
 | `reformat` field | Type           | Value                                                                                                                                                                                                                                                                                                 |
 | ---------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -374,9 +376,11 @@ it: the SHA-256 of `content.md` equals `contentSha256`; `extracted.md`, when pre
 SHA-256 `extractedSha256`, and when it is absent `contentSha256` equals `extractedSha256`; and the
 stored file, when `fileName` is set, has the SHA-256 `fileSha256`. The tool MUST check this each
 time it reads an entry. In an entry written by an older version, `fileName` and `fileBytes` can
-both be absent, `plainText` can be absent and is read as `false`, and `contentSha256` and
+both be absent, `plainText` can be absent and is read as `false`, `contentModel` can be absent and
+is read as `reformat.model` when `extracted.md` is present, else as null, and `contentSha256` and
 `fileSha256` can be absent: a file whose hash is absent is only required to exist, and `content.md`
-is compared with `extractedSha256` when `extracted.md` is absent.
+is compared with `extractedSha256` when `extracted.md` is absent. A file in the entry directory
+that `meta.json` does not describe does not make the entry invalid.
 Otherwise the tool MUST treat the entry as absent, fetch, replace every file, and add the notice
 `The cache entry was unreadable and has been replaced.`
 
@@ -394,11 +398,17 @@ time the tool writes it.
 The stored file is written as bytes, the others as UTF-8 text. A reader never sees a partly
 written file.
 
-Within one extension instance, the reads and writes of one entry take turns: a write of the
-entry's files, from its first rename to that of `meta.json`, overlaps no other write and no read
-of them, and each `meta.json` write starts from the latest one, so a revalidation and a task lose
-none of each other's fields. A call's turn is released when the call settles, whatever its write
-does then.
+Within one extension instance, the reads and writes of one entry take turns, and no two turns of
+an entry overlap. A turn covers one read of the entry; or one write, from its first rename to that
+of `meta.json`; or, for [reuse and resume](#reuse), the read of `reformat` through the task's
+first write. It ends when that work ends, or at the latest when the call that holds it settles,
+whatever its write does then. A wait ([following a task](#reformat-progress)) holds no turn. Each
+`meta.json` write starts from the latest one, so a revalidation and a task lose none of each
+other's fields.
+
+After its `meta.json` is renamed, a write removes every file of the entry directory named `file.`
+plus an extension that this `meta.json` does not name as `fileName`; a removal that fails adds the
+notice below.
 
 A fetch writes the entry before any reformat task starts; a task writes per
 [task](#reformat-task). A fetch that replaces an entry whose `reformat.sourceSha256` equals the
@@ -412,8 +422,9 @@ A failed write is the tool error
 `WebFetch: cannot write the cache entry <absolute entry path>: <reason>`, after the tool removes
 its temporary files. A write cut by its signal ([deadline, cancellation and size cap](#timeout-and-cap))
 starts no further rename and removes its temporary files. A failed or cut write that renamed a
-file leaves the old `meta.json` beside a newer file, so the entry no longer exists
-([entry layout](#entry-layout)) and the next call replaces it.
+file the old `meta.json` describes leaves that `meta.json` beside a newer file, so the entry no
+longer exists ([entry layout](#entry-layout)) and the next call replaces it. When it renamed only
+a stored file of another name, the entry stays valid, and the next write removes that file.
 
 ### 4.4 Freshness {#freshness}
 
@@ -435,7 +446,8 @@ to [character decoding](#character-decoding), [writing](#writing), [content type
 watchdog of [deadline, cancellation and size cap](#timeout-and-cap) included, the tool MUST serve the entry unchanged with status
 `stale` and the notice `Refetch failed (<error message>); serving the copy fetched at <fetchedAt>.`
 A write that was cut, or that failed after renaming a file, serves no stale copy
-([writing](#writing)). With no entry or no stale copy, the failure is the tool error itself.
+([writing](#writing)). An extraction worker stopped at its bound does serve one: the fallback
+never replaces an entry ([extraction worker](#extraction-worker)). With no entry or no stale copy, the failure is the tool error itself.
 
 ## 5. Content {#content}
 
@@ -662,18 +674,32 @@ that cannot start, throws or exits on its own fails the call with the tool error
 and that of a worker stopped at its bound instead. Data text ([data text](#data-text)) needs no
 worker.
 
-For HTML, Markdown and plain text, a worker stopped at its bound makes the plain-text fallback the
-extraction: the call goes on with it, with a null title and `plainText` `true`
-([entry layout](#entry-layout)), and adds the notice
-`Extraction timed out after <seconds> s; served plain text without structure. Text the page hides can be included.`,
-`<seconds>` as in [deadline, cancellation and size cap](#timeout-and-cap). The fallback is
-computed from the decoded body with no document built, each step in time linear in the body's
+For HTML, Markdown and plain text, a worker stopped at its bound has one of two outcomes:
+
+- When the call read an entry, the call fails with the timeout error naming `extract`, so
+  [stale copy](#stale-copy) applies and the entry is not written.
+- With no entry, the fallback becomes the extraction: the call goes on with it, with a null title
+  and `plainText` `true` ([entry layout](#entry-layout)), and adds the notice
+  `Extraction timed out after <seconds> s; served <what>. Text the page hides can be included.`,
+  `<seconds>` as in [deadline, cancellation and size cap](#timeout-and-cap) and `<what>` being
+  `plain text without structure` for HTML, else `the body with its embedded HTML unsanitized`.
+
+The fallback MUST run in a new worker thread, under the signal of the `extract` stage: a fallback
+not done at the deadline is stopped, and the call fails with the timeout error naming `extract`.
+
+For a Markdown or plain-text body, the fallback is the decoded body with text cleaning
+([text cleaning](#text-cleaning)) applied, and nothing else: no tag is removed.
+
+For HTML, the fallback is computed from the decoded body with no document built. Each step is one
+pass from the body's start to its end that never goes back, so its time is linear in the body's
 length, in this order:
 
-1. Each `<!--` up to the next `-->` is removed; then each opening tag of `script`, `style`,
-   `noscript`, `template`, `head`, `title`, `svg`, `iframe`, `object`, `textarea` or `select`
-   (`<`, the name, then white space, `/` or `>`; ASCII case-insensitive) up to and including the
-   next closing tag of that name. What is not closed runs to the end of the body.
+1. The names of this step are `script`, `style`, `noscript`, `template`, `head`, `title`, `svg`,
+   `iframe`, `object`, `textarea` and `select`, compared ASCII case-insensitively. The pass stops
+   at each `<!--` and at each opening tag of a name (`<`, the name, then white space, `/` or `>`).
+   The text from there up to and including the next `-->`, or the next closing tag of the same
+   name (`</`, the name, then white space, `/` or `>`, through its next `>`), is removed, and the
+   pass resumes after it. An unclosed comment or element runs to the end of the body.
 2. Each remaining tag, a `<` followed by an ASCII letter, `/`, `!` or `?`, up to the next `>` or
    the end of the body, is replaced: by a line feed when its name is `address`, `article`,
    `aside`, `blockquote`, `br`, `dd`, `div`, `dl`, `dt`, `figure`, `footer`, `h1` to `h6`,
@@ -687,7 +713,6 @@ length, in this order:
    and the result is trimmed and, when not empty, ends with one line feed.
 
 The fallback applies no rule of [hidden elements](#hidden-elements) ([known limits](#known-limits)).
-A fallback not done at the deadline is the timeout error naming `extract`.
 
 ## 6. Sanitizer {#sanitizer}
 
@@ -782,9 +807,9 @@ load) cannot be computed without a CSS engine. The tokens of [hidden-content tok
 approximation; text hidden by any other class is kept. Content of a closed `details` element and
 `alt` text are kept, because a reader can see them.
 
-The plain-text fallback ([extraction worker](#extraction-worker)) removes only the elements its
-step 1 names: text hidden by an attribute, a style or a class is kept, and the call's notice says
-so.
+The fallback of [extraction worker](#extraction-worker) removes, for HTML, only the comments and
+elements its step 1 names, and nothing for a Markdown or plain-text body: text hidden by an
+attribute, a style or a class is kept, and the call's notice says so.
 
 In a PDF, text hidden by its colour, white on white for example, is kept: checking colour needs
 rendering, which the tool does not do. Text in annotations and form fields is not extracted.
@@ -835,8 +860,8 @@ state, an orphaned one counts as `interrupted`.
 
 Within one extension instance at most one task runs per entry. A call that requests the reformat
 and passed the checks of [request and model](#reformat-model) compares the entry's `reformat`
-with the reformat model string and `extractedSha256`. It chooses the case in the entry's turn
-([writing](#writing)), the turn of the task's first write, and a task of this instance that runs
+with the reformat model string and `extractedSha256`. It chooses the case in one turn of the entry
+([writing](#writing)), which lasts through the task's first write, and a task of this instance that runs
 for the entry counts as case 1. The first case that holds applies:
 
 1. `state` is `running`: no task starts; the call serves the entry, and the running task goes on.
@@ -991,10 +1016,13 @@ The task writes, each file per [writing](#writing):
 2. At least every 30 s (`heartbeat`) while it runs: `meta.json` with a new `updatedAt`.
 3. When no chunk is `pending`: `extracted.md` and `content.md` ([chunks](#chunks)), each
    reformatted chunk's text taken from its chunk file, then `meta.json` with `state` `done`,
-   `finishedAt` and the new `contentSha256`. The task has then ended.
+   `finishedAt`, the new `contentSha256`, and `contentModel` set to the task's model when
+   `content.md` differs from the extraction, else to null. The task has then ended.
 
-Before step 3 a task writes neither `content.md` nor `extracted.md`: `content.md` stays the
-extraction, or the output of an earlier task, so a reader never sees a partly assembled file.
+Before step 3 a task writes neither `content.md` nor `extracted.md`, and leaves `contentModel` as
+it is: `content.md` stays the extraction, or the output of the earlier task `contentModel` names,
+so a reader never sees a partly assembled file. A fetch that sets `reformat` to null
+([writing](#writing)) sets `contentModel` to null.
 
 A task ends early, its completions aborted and their chunks left `pending`, in these cases:
 
@@ -1103,7 +1131,7 @@ Title: <title, or (none)>
 URL: <final URL>
 Fetched at: <fetchedAt>
 Length: <length of content.md> characters
-Extraction: plain text (the structured extraction timed out; refresh to retry)
+Extraction: fallback (the full extraction timed out; refresh to retry)
 Reformat: <reformat state>
 Timings: <timings>
 <each notice, one per line, in the order raised>
@@ -1119,7 +1147,8 @@ only when the entry's `plainText` is `true`.
 
 `<status>` is `fetched`, `cached`, `revalidated` or `stale`. `<reformat state>` is, by the entry's
 `reformat` when the call returns, an orphaned task counting as `interrupted` ([reuse and resume](#reuse)),
-and `<settled>` being `chunks` minus `pending`:
+and `<settled>` being `chunks` minus `pending`. When `contentModel` is not null and differs from
+`reformat.model`, the state is followed by `; content.md holds the output of <contentModel>`:
 
 | `reformat`            | `<reformat state>`                                                                                                                                                                                                          |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1143,7 +1172,7 @@ sentence the tool adds to state a fallback or a recovered problem.
 [location](#cache-location)), `absolutePath`, `cacheDir` (the absolute cache directory),
 `url`, `canonicalUrl`, `finalUrl`, `title` (string or null), `fetchedAt`, `length` (number),
 `previewLength` (number), `reformat` (the entry's `reformat`, [entry layout](#entry-layout)), `metaPath` (the display path of
-`meta.json`), `plainText` (the entry's), `timings` (an object with one number of milliseconds per name of the `Timings:`
+`meta.json`), `plainText` and `contentModel` (the entry's), `timings` (an object with one number of milliseconds per name of the `Timings:`
 line), `notices` (array of
 the notice strings) and `file`, null when the entry stores no file, else an object with `path` and
 `absolutePath` (the stored file's display and absolute paths), `contentType` (the value as
@@ -1200,7 +1229,8 @@ an older version with two equal files losing `extracted.md` when rewritten; an e
 `extracted.md` or stored file no longer matches its hash in `meta.json`, each treated as
 unreadable; an entry of an older version without `contentSha256` served from cache; and a
 refetch whose write is cut after its first rename, which fails with the timeout error, serves no
-stale copy and leaves an entry the next call replaces. A page whose extraction holds
+stale copy and leaves an entry the next call replaces; and a stored file under a name `meta.json`
+does not name, which leaves the entry served from cache and is removed by the next write. A page whose extraction holds
 only its title MUST get the notice of [title](#title).
 
 Cache location tests MUST set `env`, `homeDir` and `tmpDir` through the seam of [test seam](#test-seam), and
@@ -1229,7 +1259,7 @@ unrelated line before it.
 Deadline tests MUST set `limits` through the seam so that they run in under 5 s each, and cover:
 
 - the deadline invariant: for each stage of [deadline, cancellation and size cap](#timeout-and-cap), a call with `stall` set to it
-  settles within `deadline` plus 1000 ms: for `extract`, with the plain-text fallback and its
+  settles within `deadline` plus 1000 ms: for `extract` with no entry, with the fallback and its
   notice; for `reformat`, with the entry and the `Reformat skipped` notice of a timeout, and no
   task; for `cache` and `write`, and for the others when no entry exists, with the timeout error
   naming that stage; else with status `stale` and the `Refetch failed` notice;
@@ -1246,7 +1276,12 @@ Extraction worker tests MUST cover: a page of deeply nested elements whose extra
 the `extract` bound, served within `deadline` plus 1000 ms with status `fetched`, the fallback
 notice, the `Extraction:` line and `plainText` `true`, its visible text present and the content of
 a `script` and of a comment absent; a cached call for that entry showing the `Extraction:` line;
-the fallback of a fixed body exercising each of its steps; the same page ended within 1000 ms by
+the fallback of a fixed HTML body exercising each of its steps, `<style>a<script>b</style>c</script>d`
+giving `cd`; an HTML body of 10 MiB made of `<style></style>` pairs followed by an unclosed
+`<!--`, whose fallback is done within 2 s; a Markdown body whose fallback keeps `if (a<b)` and a
+code span holding `<div hidden>`, with its notice; a refetch of an existing entry whose extraction
+outlasts the bound, served `stale` with the entry's files unchanged; a fallback that outlasts the
+deadline, failing with the timeout error naming `extract`; the same page ended within 1000 ms by
 the abort signal; a timer of the test firing on time while an extraction runs; a Markdown body
 with embedded HTML extracted to the same text as before; and a failing worker's tool error.
 
@@ -1268,7 +1303,9 @@ Reformat task tests MUST cover:
   completion and no announcement;
 - chunk files: one whose `chunkSha256` differs from its chunk's is not used and its chunk is sent
   again; one that does not parse gives the notice;
-- the notice of a call that requests another model while a task runs;
+- the notice of a call that requests another model while a task runs; `contentModel` and the
+  `Reformat:` line while a task of a second model runs over a first model's output, and after it
+  ends;
 - reports: a `sendMessage` that throws, and a failing `interrupted` write at `session_shutdown`,
   each reported through `notify`, the first also as a notice of the next call;
 - interruption: `session_shutdown` with chunks in flight leaves `interrupted` and the settled
