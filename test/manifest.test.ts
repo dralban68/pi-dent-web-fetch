@@ -12,8 +12,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 
@@ -60,7 +61,11 @@ test("2.2 every bare specifier of index.ts and lib/ names a dependency or peer p
   );
 });
 
-test("2.2 the entry module loads with only the packages of `dependencies` installed", async (t) => {
+/**
+ * Stages `package.json`, `index.ts` and `lib/` in a temporary folder whose `node_modules` holds
+ * symlinks to the packages of `dependencies` only, as a clean install would.
+ */
+function stageInstall(t: TestContext): string {
   // The host installs the package with its devDependencies omitted and supplies the peer
   // packages itself (specs/web-fetch.md#package), so a development checkout, where the
   // devDependencies are present, hides every import that only resolves with them.
@@ -76,7 +81,32 @@ test("2.2 the entry module loads with only the packages of `dependencies` instal
     mkdirSync(dirname(target), { recursive: true });
     symlinkSync(join(root, "node_modules", name), target, "dir");
   }
+  return stage;
+}
+
+test("2.2 the entry module loads with only the packages of `dependencies` installed", async (t) => {
+  const stage = stageInstall(t);
   const result = await discoverAndLoadExtensions([join(stage, "index.ts")], stage);
   assert.deepEqual(result.errors, []);
-  assert.equal(result.extensions.length, 1);
+  // The host's own user extensions load too; only the staged entry is counted.
+  assert.equal(result.extensions.filter((e) => e.path.startsWith(stage)).length, 1);
+});
+
+// specs/web-fetch.md#extraction-worker
+test("5.10 the extraction worker entry starts and extracts from a clean install", async (t) => {
+  // specs/web-fetch.md#extraction-worker: the worker loads its entry from the installed package.
+  const stage = stageInstall(t);
+  const entry = pathToFileURL(join(stage, "lib", "extract-worker-entry.ts"));
+  const worker = new Worker(entry);
+  t.after(() => void worker.terminate());
+  const reply = new Promise<unknown>((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", (code) => reject(new Error(`the worker exited with code ${code}`)));
+  });
+  worker.postMessage({ kind: "markdown", text: "# Hi\n\nbody", finalUrl: "https://example.test/" });
+  assert.deepEqual(await reply, {
+    type: "done",
+    extracted: { markdown: "# Hi\n\nbody", title: "Hi", notices: [] },
+  });
 });
