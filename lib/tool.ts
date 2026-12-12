@@ -57,7 +57,8 @@ export const WebFetchSchema = Type.Object({
   ),
   reformat: Type.Optional(
     Type.Boolean({
-      description: "Have the reformat model fix the Markdown's formatting; text is never changed",
+      description:
+        "Start or resume the reformat of the Markdown by the reformat model; default false",
     }),
   ),
   cache: Type.Optional(
@@ -414,8 +415,8 @@ export async function runWebFetch(
   }
 
   let final = served.entry;
-  // specs/web-fetch.md#reformat-model: a configured model reformats unless switched off.
-  if (params.reformat ?? config.reformat ?? config.reformatModel !== undefined) {
+  // specs/web-fetch.md#reformat-model: only a call whose `reformat` is `true` requests the reformat.
+  if (params.reformat === true) {
     final = await applyReformat(final, config, ctx, location, paths, notices, signal);
   }
   const meta = final.meta;

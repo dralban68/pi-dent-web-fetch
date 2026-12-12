@@ -8,7 +8,7 @@ import { test } from "node:test";
 import type { WebConfig } from "../lib/config.ts";
 import { call, html, resultText, startServer, stubRegistry, tempDir, text } from "./helpers.ts";
 
-const REFORMAT: WebConfig = { reformat: true, reformatModel: "stub/fast", diagnostics: [] };
+const REFORMAT: WebConfig = { reformatModel: "stub/fast", diagnostics: [] };
 const SOURCE = "Title\n\nsome text that\nwraps badly\n\n- one\n- two\n";
 const VALID = "# Title\n\nsome text that wraps badly\n\n- one\n- two";
 
@@ -22,7 +22,7 @@ test("4.2 a reformatted entry holds both files; a refetch that makes them equal 
   const { registry } = stubRegistry(() => ({ text: VALID }));
   const reformatted = await call(
     cwd,
-    { url: `${server.origin}/doc` },
+    { url: `${server.origin}/doc`, reformat: true },
     { config: REFORMAT, registry },
   );
   const { path } = reformatted.details;
@@ -62,7 +62,7 @@ test("4.2 an entry whose extracted.md was deleted is served from the cache", asy
   // The reformat reads the extraction from content.md.
   const reformatted = await call(
     cwd,
-    { url: `${server.origin}/doc` },
+    { url: `${server.origin}/doc`, reformat: true },
     { config: REFORMAT, registry },
   );
   assert.equal(reformatted.details.reformat?.reformatted, 1);
@@ -76,7 +76,7 @@ test("4.2 without extracted.md, a content.md that no longer matches extractedSha
   const { registry } = stubRegistry(() => ({ text: VALID }));
   const reformatted = await call(
     cwd,
-    { url: `${server.origin}/doc` },
+    { url: `${server.origin}/doc`, reformat: true },
     { config: REFORMAT, registry },
   );
   await rm(join(cwd, reformatted.details.extractedPath), { force: true });
@@ -103,28 +103,29 @@ test("5.4 a page whose extraction is only its title gets the title-only notice",
   );
 });
 
-test("7.1 a configured reformat model reformats by default; web.reformat false or the parameter turns it off", async (t) => {
+// specs/web-fetch.md#reformat-model: `web.reformatModel` starts no reformat; the call's parameter does.
+test("7.1 a configured reformat model starts no reformat; only the parameter starts one", async (t) => {
   const server = await startServer(t);
   const cwd = await tempDir(t);
   server.route("/doc", text(SOURCE));
   const { registry, prompts } = stubRegistry(() => ({ text: VALID }));
   const modelOnly: WebConfig = { reformatModel: "stub/fast", diagnostics: [] };
-  const on = await call(cwd, { url: `${server.origin}/doc` }, { config: modelOnly, registry });
-  assert.equal(on.details.reformat?.reformatted, 1);
-  assert.deepEqual(await files(cwd, on.details.path), ["content.md", "extracted.md", "meta.json"]);
-  const before = prompts.length;
-  const off: WebConfig = { reformat: false, reformatModel: "stub/fast", diagnostics: [] };
-  const cwd2 = await tempDir(t);
-  const plain = await call(cwd2, { url: `${server.origin}/doc` }, { config: off, registry });
+  const plain = await call(cwd, { url: `${server.origin}/doc` }, { config: modelOnly, registry });
   assert.equal(plain.details.reformat, null);
-  const param = await call(
-    await tempDir(t),
-    { url: `${server.origin}/doc`, reformat: false },
+  assert.deepEqual(await files(cwd, plain.details.path), ["content.md", "meta.json"]);
+  const asked = await tempDir(t);
+  const on = await call(
+    asked,
+    { url: `${server.origin}/doc`, reformat: true },
     { config: modelOnly, registry },
   );
-  assert.equal(param.details.reformat, null);
-  assert.equal(prompts.length, before, "no completion when switched off");
-  assert.deepEqual(await files(cwd2, plain.details.path), ["content.md", "meta.json"]);
+  assert.equal(on.details.reformat?.reformatted, 1);
+  assert.deepEqual(await files(asked, on.details.path), [
+    "content.md",
+    "extracted.md",
+    "meta.json",
+  ]);
+  assert.equal(prompts.length, 1, "one completion, for the call that requested the reformat");
 });
 
 test("7.1 a reformat whose every chunk is kept leaves no extracted.md", async (t) => {
@@ -132,7 +133,11 @@ test("7.1 a reformat whose every chunk is kept leaves no extracted.md", async (t
   const cwd = await tempDir(t);
   server.route("/doc", text(SOURCE));
   const { registry } = stubRegistry(() => ({ text: "completely different words" }));
-  const result = await call(cwd, { url: `${server.origin}/doc` }, { config: REFORMAT, registry });
+  const result = await call(
+    cwd,
+    { url: `${server.origin}/doc`, reformat: true },
+    { config: REFORMAT, registry },
+  );
   assert.equal(result.details.reformat?.reformatted, 0);
   assert.deepEqual(await files(cwd, result.details.path), ["content.md", "meta.json"]);
   assert.ok(!resultText(result).includes("\nExtracted: "));

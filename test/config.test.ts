@@ -22,20 +22,31 @@ function load(files: Record<string, string>, env: Record<string, string> = {}) {
   return loadWebConfig({ cwd: "/work", homeDir: "/home/u", env, readFile: (path) => files[path] });
 }
 
-test("8 reads web.reformat and web.reformatModel; the project layer wins", () => {
+test("8 reads web.reformatModel; the project layer wins", () => {
   const config = load(
     {
-      [GLOBAL]:
-        '{ "web": { "reformat": true, "reformatModel": "a/b" }, "modelClasses": { "fast": "a/b" } }',
+      [GLOBAL]: '{ "web": { "reformatModel": "a/b" }, "modelClasses": { "fast": "a/b" } }',
       [PROJECT]: '// comment\n{ "web": { "reformatModel": " ${env.MODEL} ", }, }',
     },
     { MODEL: "c/d:low" },
   );
   assert.deepEqual(config, {
-    reformat: true,
     reformatModel: "c/d:low",
     modelClasses: { fast: "a/b" },
     diagnostics: [],
+  });
+});
+
+// specs/web-fetch.md#configuration: web.reformat is no longer read, with any value, and is not an unknown key.
+test("8 web.reformat of any value is reported once, ignored, and no unknown key", () => {
+  const config = load({
+    [GLOBAL]: '{ "web": { "reformat": true, "reformatModel": "a/b" } }',
+  });
+  assert.deepEqual(config, {
+    reformatModel: "a/b",
+    diagnostics: [
+      `${GLOBAL}: web.reformat is no longer read; the reformat runs only when a call passes reformat: true`,
+    ],
   });
 });
 
@@ -43,10 +54,9 @@ test("8 reports each invalid value once, naming its layer, and ignores it", () =
   const config = load({
     [GLOBAL]: '{ "web": { "reformat": "yes", "reformatModel": "  ", "extra": 1, "another": 2 } }',
   });
-  assert.equal(config.reformat, undefined);
   assert.equal(config.reformatModel, undefined);
   assert.deepEqual(config.diagnostics, [
-    `${GLOBAL}: web.reformat must be true or false`,
+    `${GLOBAL}: web.reformat is no longer read; the reformat runs only when a call passes reformat: true`,
     `${GLOBAL}: web.reformatModel must be a non-empty string`,
     `${GLOBAL}: web has unknown keys another, extra`,
   ]);
@@ -56,8 +66,8 @@ test("8 reports each invalid value once, naming its layer, and ignores it", () =
 });
 
 test("8 a layer that does not parse is dropped without a diagnostic", () => {
-  const config = load({ [GLOBAL]: '{ "web": { "reformat": true } }', [PROJECT]: "{ nope" });
-  assert.deepEqual(config, { reformat: true, diagnostics: [] });
+  const config = load({ [GLOBAL]: '{ "web": { "reformatModel": "a/b" } }', [PROJECT]: "{ nope" });
+  assert.deepEqual(config, { reformatModel: "a/b", diagnostics: [] });
 });
 
 const INVENTORY = [
@@ -155,7 +165,7 @@ test("2.1 the extension registers WebFetch, and reports configuration diagnostic
   const { tmpdir } = await import("node:os");
   const dir = await mkdtemp(join(tmpdir(), "pi-dent-web-fetch-index-"));
   await mkdir(join(dir, ".pi", "pi-dent"), { recursive: true });
-  await writeFile(join(dir, ".pi", "pi-dent", "pi-dent.conf"), '{ "web": { "reformat": 1 } }');
+  await writeFile(join(dir, ".pi", "pi-dent", "pi-dent.conf"), '{ "web": { "reformat": true } }');
   const saved = process.cwd();
   process.chdir(dir);
   try {
@@ -172,7 +182,7 @@ test("2.1 the extension registers WebFetch, and reports configuration diagnostic
     handlers.get("session_start")?.({ type: "session_start" }, ctx);
     handlers.get("session_start")?.({ type: "session_start" }, ctx);
     assert.deepEqual(notified, [
-      `warning: pi-dent-web-fetch: ${join(process.cwd(), ".pi", "pi-dent", "pi-dent.conf")}: web.reformat must be true or false`,
+      `warning: pi-dent-web-fetch: ${join(process.cwd(), ".pi", "pi-dent", "pi-dent.conf")}: web.reformat is no longer read; the reformat runs only when a call passes reformat: true`,
     ]);
   } finally {
     process.chdir(saved);

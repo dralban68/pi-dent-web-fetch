@@ -10,7 +10,7 @@ import { checkChunk, reduce } from "../lib/reduce.ts";
 import { chunkBudget, chunks } from "../lib/reformat.ts";
 import { call, html, resultText, startServer, stubRegistry, tempDir, text } from "./helpers.ts";
 
-const CONFIG: WebConfig = { reformat: true, reformatModel: "stub/fast", diagnostics: [] };
+const CONFIG: WebConfig = { reformatModel: "stub/fast", diagnostics: [] };
 
 test("7.5 the reduction strips markup, keeps link text and URLs, and collapses white space", () => {
   const r = reduce(
@@ -136,8 +136,13 @@ async function fetchMarkdown(
   const cwd = await tempDir(t);
   server.route("/doc", text(body));
   const stub = stubRegistry(reply, [{ provider: "stub", id: "fast", maxTokens, reasoning: false }]);
+  // specs/web-fetch.md#reformat-model: only the call's `reformat` parameter requests the reformat.
   const run = (extra: { reformat?: boolean } = {}) =>
-    call(cwd, { url: `${server.origin}/doc`, ...extra }, { config, registry: stub.registry });
+    call(
+      cwd,
+      { url: `${server.origin}/doc`, reformat: true, ...extra },
+      { config, registry: stub.registry },
+    );
   const result = await run();
   const content = await readFile(join(cwd, result.details.path), "utf8");
   return { result, content, prompts: stub.prompts, run, cwd };
@@ -230,7 +235,7 @@ test("7.5 a table from conversion is reformatted and accepted", async (t) => {
   }));
   const result = await call(
     cwd,
-    { url: `${server.origin}/t` },
+    { url: `${server.origin}/t`, reformat: true },
     { config: CONFIG, registry: stub.registry },
   );
   assert.ok(stub.prompts[0]?.includes("| Name | Size |"));
@@ -240,7 +245,6 @@ test("7.5 a table from conversion is reformatted and accepted", async (t) => {
 
 test("7.1 without a reformat model the content is served unreformatted, with a notice", async (t) => {
   const { result, prompts } = await fetchMarkdown(t, SOURCE, () => ({ text: VALID }), {
-    reformat: true,
     diagnostics: [],
   });
   assert.equal(prompts.length, 0);
@@ -258,7 +262,7 @@ test("7.1 an unresolvable model or one without auth is skipped, with a notice", 
   server.route("/", text(SOURCE));
   const missing = await call(
     cwd,
-    { url: `${server.origin}/` },
+    { url: `${server.origin}/`, reformat: true },
     { config: { ...CONFIG, reformatModel: "nope/none" } },
   );
   assert.match(
@@ -268,7 +272,7 @@ test("7.1 an unresolvable model or one without auth is skipped, with a notice", 
   const noAuth = stubRegistry(() => ({ text: VALID }), undefined, false);
   const locked = await call(
     cwd,
-    { url: `${server.origin}/` },
+    { url: `${server.origin}/`, reformat: true },
     { config: CONFIG, registry: noAuth.registry },
   );
   assert.ok(
@@ -279,23 +283,36 @@ test("7.1 an unresolvable model or one without auth is skipped, with a notice", 
   assert.equal(noAuth.prompts.length, 0);
 });
 
-test("7.1 a model class resolves through modelClasses, and the parameter overrides web.reformat", async (t) => {
+// specs/web-fetch.md#reformat-model: `web.reformatModel` names the model and requests nothing.
+test("7.1 a model class resolves through modelClasses; only reformat: true requests the reformat", async (t) => {
   const config: WebConfig = {
-    reformat: false,
     reformatModel: "fast:off",
     modelClasses: { fast: "stub/fast" },
     diagnostics: [],
   };
   const server = await startServer(t);
-  const cwd = await tempDir(t);
   server.route("/", text(SOURCE));
-  const stub = stubRegistry(() => ({ text: VALID }));
-  const off = await call(cwd, { url: `${server.origin}/` }, { config, registry: stub.registry });
+  const url = `${server.origin}/`;
+  const start = stubRegistry(() => ({ text: VALID }));
+  const plain = await call(await tempDir(t), { url }, { config, registry: start.registry });
+  assert.equal(plain.details.reformat, null);
+  assert.equal(start.prompts.length, 0);
+  assert.ok(
+    !plain.details.notices.some((notice) => notice.startsWith("Reformat skipped")),
+    "no skip notice for a call that requests no reformat",
+  );
+  const refused = stubRegistry(() => ({ text: VALID }));
+  const off = await call(
+    await tempDir(t),
+    { url, reformat: false },
+    { config, registry: refused.registry },
+  );
   assert.equal(off.details.reformat, null);
+  assert.equal(refused.prompts.length, 0);
   const on = await call(
-    cwd,
-    { url: `${server.origin}/`, reformat: true },
-    { config, registry: stub.registry },
+    await tempDir(t),
+    { url, reformat: true },
+    { config, registry: refused.registry },
   );
   assert.equal(on.details.reformat?.model, "fast:off");
   assert.equal(on.details.reformat?.reformatted, 1);
@@ -310,13 +327,15 @@ test("7.2 a cached reformat by the same model is reused with no completion", asy
 });
 
 test("7.2 an unreformatted entry is reformatted from its extraction without refetching", async (t) => {
-  const { prompts, run } = await fetchMarkdown(t, SOURCE, () => ({ text: VALID }), {
-    reformat: false,
-    reformatModel: "stub/fast",
-    diagnostics: [],
-  });
-  assert.equal(prompts.length, 0);
-  const later = await run({ reformat: true });
+  const server = await startServer(t);
+  const cwd = await tempDir(t);
+  server.route("/doc", text(SOURCE));
+  const stub = stubRegistry(() => ({ text: VALID }));
+  const options = { config: CONFIG, registry: stub.registry };
+  const plain = await call(cwd, { url: `${server.origin}/doc` }, options);
+  assert.equal(plain.details.reformat, null);
+  assert.equal(stub.prompts.length, 0);
+  const later = await call(cwd, { url: `${server.origin}/doc`, reformat: true }, options);
   assert.equal(later.details.status, "cached");
   assert.equal(later.details.reformat?.reformatted, 1);
 });

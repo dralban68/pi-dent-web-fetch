@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { parseTree, type Node, type ParseError } from "jsonc-parser";
 
 const ROOT_KEY = "web";
+/** `reformat` is listed only so that it stays out of the unknown keys: it is no longer read. */
 const WEB_KEYS: readonly string[] = ["cache", "reformat", "reformatModel"];
 
 export type Environment = Readonly<Record<string, string | undefined>>;
@@ -21,7 +22,6 @@ export interface ConfigLayer {
 }
 
 export interface WebConfig {
-  readonly reformat?: boolean;
   readonly reformatModel?: string;
   /** `web.cache`, trimmed, with the file of the layer that set it (specs/web-fetch.md#cache-location). */
   readonly cache?: { readonly value: string; readonly file: string };
@@ -182,10 +182,11 @@ export function resolveConfig(layers: {
   }
 
   const diagnostics: string[] = [];
-  let reformat: { reformat?: boolean } = {};
+  // specs/web-fetch.md#configuration: web.reformat is a key of earlier versions; with any value it is reported and ignored.
   if (Object.hasOwn(web, "reformat")) {
-    if (typeof web.reformat === "boolean") reformat = { reformat: web.reformat };
-    else diagnostics.push(`${ownerOf([ROOT_KEY, "reformat"])}: web.reformat must be true or false`);
+    diagnostics.push(
+      `${ownerOf([ROOT_KEY, "reformat"])}: web.reformat is no longer read; the reformat runs only when a call passes reformat: true`,
+    );
   }
   let model: { reformatModel?: string } = {};
   if (Object.hasOwn(web, "reformatModel")) {
@@ -211,7 +212,7 @@ export function resolveConfig(layers: {
   if (unknown.length > 0) {
     diagnostics.push(`${ownerOf([ROOT_KEY])}: web has unknown keys ${unknown.join(", ")}`);
   }
-  return { ...reformat, ...model, ...cache, ...modelClasses, diagnostics };
+  return { ...model, ...cache, ...modelClasses, diagnostics };
 }
 
 /** Both layers read, parsed and resolved; called once per extension instance (specs/web-fetch.md#configuration). */
