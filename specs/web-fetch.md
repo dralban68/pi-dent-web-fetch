@@ -873,7 +873,7 @@ In the first case the stage does not run.
 ### 7.2 Reuse and resume {#reuse}
 
 A reformat task is a task of pi-dent's extension task API (pi-dent-agent
-`specs/extension-task-api.md`, as of its commit `6fc1d2a`) when pi-dent answers on the event bus, else it runs in this
+`specs/extension-task-api.md`, sections 1 to 5) when pi-dent answers on the event bus, else it runs in this
 process with no task row. The subset of that API this spec relies on: a request is an object
 emitted on the channel `pi-dent:extension-task:v1`, and pi-dent sets its `result` field before
 `emit` returns.
@@ -1438,7 +1438,8 @@ package declared in `dependencies` or `peerDependencies`.
   grammar, model classes, resolution, `fallback` and thinking precedence.
 - [pi-dent extension task API] pi-dent-agent `specs/extension-task-api.md`: the channel, the
   `probe`, `find` and `register` requests, joining, the controller, progress, settlement and
-  cancellation.
+  cancellation (Sections 1 to 5). Specified but not yet implemented by pi-dent: until it is,
+  `probe` gets no answer and every task runs standalone.
 
 ## 12. Specification gaps {#specification-gaps}
 
