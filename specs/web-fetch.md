@@ -932,6 +932,12 @@ The call then reads the entry's `reformat` and acts in one turn of the entry
    A call that joined a task whose budget is not the call's `timeout`, 900 s when absent, adds
    the notice `Joined task <taskId>; its budget of <seconds> s is kept.`, `<taskId>` being
    `in this process` standalone and `<seconds>` the task's budget.
+   A task of this process whose source extraction is not the entry's `extractedSha256` (a
+   refetch replaced the extraction) is never joined: the call first stops it, so it settles
+   `cancelled` as for a replaced entry ([task](#reformat-task)), then emits `register`, which
+   pi-dent queues behind the stopping job, or standalone starts a new task once the old one has
+   stopped. The call adds the notice
+   `Reformat task for the previous extraction stopped; a new task started.`
 
 The call does not wait for the task: it returns the entry with the `Reformat:` line of
 [text](#result-text). At most one task runs per entry key within one job table of pi-dent, and
