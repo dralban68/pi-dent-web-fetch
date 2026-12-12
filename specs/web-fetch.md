@@ -935,9 +935,10 @@ The call then reads the entry's `reformat` and acts in one turn of the entry
    `in this process` standalone and `<seconds>` the task's budget.
    A task of this process whose source extraction is not the entry's `extractedSha256` (a
    refetch replaced the extraction) is never joined: the call first stops it, so it settles
-   `cancelled` as for a replaced entry ([task](#reformat-task)), then emits `register`, which
-   pi-dent queues behind the stopping job, or standalone starts a new task once the old one has
-   stopped. The call adds the notice
+   `cancelled` as for a replaced entry ([task](#reformat-task)), waits, within the `reformat`
+   stage, until it has settled (its job has then left pi-dent's job table, since an extension
+   cannot mark its own job stopping), and then emits `register` or standalone starts a new task.
+   The call adds the notice
    `Reformat task for the previous extraction stopped; a new task started.`
 
 The call does not wait for the task: it returns the entry with the `Reformat:` line of
