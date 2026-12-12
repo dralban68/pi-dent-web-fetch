@@ -231,6 +231,47 @@ test("timeout-and-cap: a slow but steady body, never idle, ends at the deadline 
   assert.ok(outcome.ms <= limits.deadline + 1000, `settled after ${outcome.ms} ms`);
 });
 
+// specs/web-fetch.md#timeout-and-cap: a stage ends at its own bound, long before a long deadline.
+test("timeout-and-cap: a 3600 s timeout with a stalled resolve settles within idle plus 1000 ms", async (t) => {
+  const { cwd, url, resolve } = await setup(t);
+  const idle = 300;
+  const outcome = await settle(
+    call(cwd, { url, timeout: 3600 }, { resolve, limits: { idle }, stall: "resolve" }),
+  );
+  failedWith(outcome, timedOut("resolve"));
+  assert.ok(outcome.ms <= idle + 1000, `settled after ${outcome.ms} ms`);
+});
+
+// specs/web-fetch.md#timeout-and-cap: a deadline past the longest timer is armed in steps.
+test("timeout-and-cap: a timeout above 2147484 s is not ended early and ends at its time", async (t) => {
+  const { cwd, url, resolve } = await setup(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const seconds = 2_147_485;
+  const deadlineMs = seconds * 1000;
+  let atWrite: () => void = () => {};
+  const writing = new Promise<void>((reached) => {
+    atWrite = reached;
+  });
+  const onUpdate = (update: { details: WebFetchProgress }) => {
+    if (update.details.stage === "write") atWrite();
+  };
+  const outcome = settle(
+    call(cwd, { url, timeout: seconds }, { resolve, stall: "write", onUpdate }),
+  );
+  await writing;
+  let ended = false;
+  void outcome.then(() => {
+    ended = true;
+  });
+  t.mock.timers.tick(deadlineMs - 1000);
+  await new Promise((later) => setImmediate(later));
+  assert.equal(ended, false, "the call is not ended before its deadline");
+  t.mock.timers.tick(1000);
+  // The watchdog's grace is armed at the deadline, so it fires in a later tick of the fake clock.
+  t.mock.timers.tick(500);
+  failedWith(await outcome, timedOut("write"));
+});
+
 // specs/web-fetch.md#tool, specs/web-fetch.md#timeout-and-cap: the `timeout` parameter.
 test("tool: a timeout shorter than the default ends a stalled body", async (t) => {
   const { server, cwd, url, resolve } = await setup(t);

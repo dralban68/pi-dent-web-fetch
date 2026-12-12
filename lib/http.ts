@@ -17,6 +17,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { blockedKind, canonicalIp, isLocalhostName, resolveAddresses } from "./address.ts";
 import { isTextMediaType, mediaType } from "./decode.ts";
 import { WebFetchError, WebFetchTimeoutError, errorMessage, type TimeoutStage } from "./errors.ts";
+import { stepTimer } from "./timer.ts";
 
 export const MAX_REDIRECTS = 5;
 /** specs/web-fetch.md#timeout-and-cap: `fetch` and `idle`, in ms, unless `FetchRequest.limits` replaces them. */
@@ -289,7 +290,7 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResponse> {
   const fetchMs = request.limits?.fetch ?? FETCH_LIMITS.fetch;
   const idleMs = request.limits?.idle ?? FETCH_LIMITS.idle;
   const budget = new AbortController();
-  const budgetTimer = setTimeout(() => budget.abort(), fetchMs);
+  const cancelBudget = stepTimer(fetchMs, () => budget.abort());
   const clock: CallClock = {
     start: performance.now(),
     url: request.url,
@@ -382,6 +383,6 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResponse> {
     if (error instanceof WebFetchError) throw error;
     throw new WebFetchError("fetch", `WebFetch: fetching ${hop} failed: ${errorMessage(error)}`);
   } finally {
-    clearTimeout(budgetTimer);
+    cancelBudget();
   }
 }

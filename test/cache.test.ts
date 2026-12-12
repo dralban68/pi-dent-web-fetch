@@ -17,6 +17,7 @@ import {
   type Meta,
 } from "../lib/cache.ts";
 import type { CacheLocation } from "../lib/location.ts";
+import type { Turns } from "../lib/turns.ts";
 import { call, html, resultText, startServer, tempDir, text } from "./helpers.ts";
 
 const PAGE = `<article><h1>Cached</h1><p>${"Text worth caching for later reading. ".repeat(10)}</p></article>`;
@@ -456,6 +457,32 @@ test("4.3 no two turns of one entry overlap", async (t) => {
   });
   await new Promise((settle) => setImmediate(settle));
   assert.deepEqual(order, ["first start"], "the second turn waits");
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ["first start", "first end", "second"]);
+});
+
+// specs/web-fetch.md#writing: turns are per process, shared by every extension instance.
+test("4.3 a second copy of the turns module takes turns on the same entry", async (t) => {
+  const cwd = await tempDir(t);
+  const { paths } = store(cwd);
+  const copy: { readonly createTurns: () => Turns } = await import(
+    new URL("../lib/turns.ts?instance=second", import.meta.url).href
+  );
+  const order: string[] = [];
+  let release: () => void = () => {};
+  const first = withEntryTurn(paths.dir, async () => {
+    order.push("first start");
+    await new Promise<void>((settle) => {
+      release = settle;
+    });
+    order.push("first end");
+  });
+  const second = copy.createTurns().run(paths.dir, async () => {
+    order.push("second");
+  });
+  await new Promise((settle) => setImmediate(settle));
+  assert.deepEqual(order, ["first start"], "the other copy's turn waits");
   release();
   await Promise.all([first, second]);
   assert.deepEqual(order, ["first start", "first end", "second"]);

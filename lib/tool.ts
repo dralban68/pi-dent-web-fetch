@@ -53,6 +53,7 @@ import {
 } from "./pdf.ts";
 import { isReusable, reformat, type Registry } from "./reformat.ts";
 import { canonicalIp } from "./address.ts";
+import { stepTimer } from "./timer.ts";
 import { boundTurns } from "./turns.ts";
 import { canonicalUrl, validateUrl } from "./url.ts";
 
@@ -64,8 +65,6 @@ export const DEFAULT_TIMEOUT_SECONDS = 300;
 export const STAGE_LIMITS = { idle: 10_000, reserve: 2_000 } as const;
 /** How long a stage whose signal fired waits for its work to stop before it settles regardless. */
 const WATCHDOG_GRACE_MS = 500;
-/** The longest delay `setTimeout` honours; it fires at once above it. */
-const MAX_TIMER_MS = 2_147_483_647;
 
 export const WebFetchSchema = Type.Object({
   url: Type.String({ description: "The http or https page to fetch" }),
@@ -190,10 +189,6 @@ function userAgent(): string {
 
 const USER_AGENT = userAgent();
 
-function timerDelay(ms: number): number {
-  return Math.min(MAX_TIMER_MS, Math.max(0, ms));
-}
-
 /**
  * One call's deadline, stages, progress and timings (specs/web-fetch.md#timeout-and-cap,
  * specs/web-fetch.md#progress, specs/web-fetch.md#result-text).
@@ -209,7 +204,7 @@ class CallClock {
   readonly signal: AbortSignal;
   private readonly caller: AbortSignal | undefined;
   private readonly deadline = new AbortController();
-  private readonly timer: ReturnType<typeof setTimeout>;
+  private readonly cancelDeadline: () => void;
   private readonly timings = new Map<Stage, number>();
   private readonly onUpdate: ProgressUpdate | undefined;
   private current: Stage = "cache";
@@ -233,7 +228,7 @@ class CallClock {
     this.idleMs = limits.idle ?? STAGE_LIMITS.idle;
     // `reserve` is 2 s, or a tenth of the timeout when that is less.
     this.reserveMs = Math.min(limits.reserve ?? STAGE_LIMITS.reserve, deadlineMs / 10);
-    this.timer = setTimeout(() => this.deadline.abort(), timerDelay(deadlineMs));
+    this.cancelDeadline = stepTimer(deadlineMs, () => this.deadline.abort());
     this.signal =
       caller === undefined ? this.deadline.signal : AbortSignal.any([caller, this.deadline.signal]);
   }
@@ -248,7 +243,7 @@ class CallClock {
   }
 
   dispose(): void {
-    clearTimeout(this.timer);
+    this.cancelDeadline();
   }
 
   /** Starts a stage: the progress update, and its time until the returned function is called. */
@@ -288,8 +283,8 @@ class CallClock {
       (source): source is AbortSignal => source !== undefined,
     );
     const idle = new AbortController();
-    const idleTimer =
-      bounds.idle === true ? setTimeout(() => idle.abort(), timerDelay(this.idleMs)) : undefined;
+    const cancelIdle =
+      bounds.idle === true ? stepTimer(this.idleMs, () => idle.abort()) : undefined;
     sources.push(idle.signal);
     const signal = AbortSignal.any(sources);
     try {
@@ -299,7 +294,7 @@ class CallClock {
           : Promise.resolve().then(() => work(signal));
       return await this.watch(signal, pending, () => this.failure(stage));
     } finally {
-      clearTimeout(idleTimer);
+      cancelIdle?.();
       end();
     }
   }
@@ -322,7 +317,7 @@ class CallClock {
       resolve: options.resolve ?? systemResolver,
       allowedAddresses: new Set((options.allowedAddresses ?? []).map(canonicalIp)),
       // The fetch over all hops has no budget of its own: it ends at the deadline.
-      limits: { fetch: timerDelay(this.deadlineMs - this.elapsed()), idle: this.idleMs },
+      limits: { fetch: this.deadlineMs - this.elapsed(), idle: this.idleMs },
       onStage: (stage) => this.begin(stage),
       stall,
     });
