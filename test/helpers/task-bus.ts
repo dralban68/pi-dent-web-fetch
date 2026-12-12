@@ -61,15 +61,15 @@ export function taskBus(registry: Registry, mode: BusMode = "answer") {
   const graces = new Map<FakeJob, ReturnType<typeof setTimeout>>();
   let called = 0;
 
-  /** The jobs of a key still in the job table, stopping and queued ones included (§5). */
+  /** The jobs of a key still in the job table, stopping and queued ones included (extension-task-api.md §5). */
   const held = (key: string): FakeJob[] =>
     jobs.filter((job) => job.key === key && job.settledAt === 0);
 
-  /** The job a request of `key` joins: the live one that is not stopping (§3.1). */
+  /** The job a request of `key` joins: the live one that is not stopping (extension-task-api.md §3.1). */
   const joinable = (key: string): FakeJob | undefined =>
     held(key).find((job) => !job.abort.signal.aborted);
 
-  /** The job leaves the job table, settling every row with `value` (§4.3, §4.4). */
+  /** The job leaves the job table, settling every row with `value` (extension-task-api.md §4.3, §4.4). */
   const leave = (job: FakeJob, value: TaskSettlement): void => {
     if (job.settledAt !== 0) return;
     job.settledAt = performance.now();
@@ -77,14 +77,14 @@ export function taskBus(registry: Registry, mode: BusMode = "answer") {
     if (grace !== undefined) clearTimeout(grace);
     graces.delete(job);
     settling.get(job)?.(value);
-    // A queued job's `run` is called in a microtask once the job it waits for left (§4).
+    // A queued job's `run` is called in a microtask once the job it waits for left (extension-task-api.md §4).
     for (const next of jobs) {
       if (next.queuedAfter !== job || next.started || next.settledAt !== 0) continue;
       queueMicrotask(() => start(next));
     }
   };
 
-  /** Calls the job's `run`, once, and settles the job with its value (§4, §4.3). */
+  /** Calls the job's `run`, once, and settles the job with its value (extension-task-api.md §4, §4.3). */
   const start = (job: FakeJob): void => {
     const run = runs.get(job);
     if (run === undefined || job.started || job.settledAt !== 0) return;
@@ -148,7 +148,7 @@ export function taskBus(registry: Registry, mode: BusMode = "answer") {
         }),
         settledAt: 0,
         started: false,
-        // A job whose key equals that of a stopping live job is queued (§4).
+        // A job whose key equals that of a stopping live job is queued (extension-task-api.md §4).
         queuedAfter: stopping,
       };
       jobs.push(job);
@@ -166,7 +166,7 @@ export function taskBus(registry: Registry, mode: BusMode = "answer") {
     /** How many jobs had their `run` called. */
     runs: () => called,
     /**
-     * Cancels a job as `Task kill` does (§4.4): a job whose `run` was not called leaves the job table
+     * Cancels a job as `Task kill` does (extension-task-api.md §4.4): a job whose `run` was not called leaves the job table
      * at once, else its signal aborts and its stop grace is armed.
      */
     kill(job: FakeJob): number {

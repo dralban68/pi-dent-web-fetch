@@ -721,7 +721,7 @@ test("progress: a timed-out chunk is in the controller's counts and its line", a
   assert.deepEqual((await s.meta()).reformat.kept, { "timed out": 1 });
 });
 
-// specs/web-fetch.md#reuse, pi-dent-agent specs/extension-task-api.md#cancellation: a job cancelled
+// specs/web-fetch.md#reuse, pi-dent-agent extension-task-api.md §4.4: a job cancelled
 // while queued starts no task, so its record must not be joined by a later call.
 test("kill: a queued job cancelled before its run leaves no record, and a later call starts its own task", async (t) => {
   const s = await setup(t, 2);
@@ -754,7 +754,7 @@ test("kill: a queued job cancelled before its run leaves no record, and a later 
   assert.equal((await s.meta()).reformat.state, "done");
 });
 
-// specs/web-fetch.md#reuse, pi-dent-agent specs/extension-task-api.md#joining: a register whose key
+// specs/web-fetch.md#reuse, pi-dent-agent extension-task-api.md §3.1: a register whose key
 // names only a stopping job is queued behind it.
 test("kill: a call while the entry's job is stopping registers a queued job that runs after it leaves", async (t) => {
   const s = await setup(t, 2);

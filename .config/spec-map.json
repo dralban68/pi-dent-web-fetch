@@ -1,6 +1,7 @@
 {
   "externalSpecs": {
     "config-file.md": "pi-dent-agent's specs/config-file.md",
-    "model-string.md": "pi-dent-agent's specs/model-string.md"
+    "model-string.md": "pi-dent-agent's specs/model-string.md",
+    "extension-task-api.md": "pi-dent-agent's specs/extension-task-api.md"
   }
 }
