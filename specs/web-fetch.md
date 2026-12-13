@@ -449,9 +449,7 @@ Every read and write of an entry holds its lock ([entry lock](#entry-lock)). Eac
 write starts from the latest one, so a revalidation and a task lose none of each other's fields.
 After it takes the lock and before its first temporary file, a call's write removes every file of
 the entry directory and of its `reformat` directory whose name starts with `.` and ends in `.tmp`,
-which a writer ended mid-write left behind, and every `.lock-<token>` file of the entry directory
-whose modification time is more than `lockLease` before now ([entry lock](#entry-lock)), which a
-taker ended mid-take left behind; a removal that fails adds the notice
+which a writer ended mid-write left behind; a removal that fails adds the notice
 `Cannot remove <absolute path of the file>: <reason>.`
 
 After its `meta.json` is renamed, a write removes every file of the entry directory named `file.`
@@ -523,28 +521,31 @@ are never part of the hold of the call that started it.
 The holder record is a JSON object: `pid` and `thread`, the taker's identity (`identity` of
 [test seam](#test-seam); in a job worker, the job input's `pid` and the worker's `threadId`);
 `job`, the job input's `jobId` for a hold of a job, else null; `token`, a random UUID new for each
-hold; and `takenAt`, in the format of `fetchedAt`. To take the lock, the taker writes its record
-to the file `.lock-<token>` in the entry directory, creates `.lock` as a hard link to it, and then
-removes `.lock-<token>`, whether the link was created or not. A link created means the lock is
-taken; a link refused because `.lock` exists means it is held.
+hold; and `takenAt`, in the format of `fetchedAt`. To take the lock, the taker creates `.lock`
+with exclusive create (`wx`), only when it does not exist, and writes its record into it. A file
+created means the lock is taken; a create refused because `.lock` exists means it is held. A
+`.lock` whose record is not written yet, or only in part, is judged by the lease like any other.
 
 While it holds the lock, the holder renews it at least every 1000 ms (`lockRefresh`): it reads
 `.lock` and, when `.lock` holds its record byte for byte, sets its modification time to now.
 When `.lock` is absent or holds another record, or the renewal fails, the hold is lost. A `.lock`
 whose modification time is more than 10000 ms (`lockLease`) before now, by the taker's clock, is
 dead, whatever it holds, a text that does not parse as a holder record included; any other is
-alive. For the `onEnd` handler of a job, a `.lock` whose record has that job's `jobId` as `job`
-is also dead: the job's worker has exited.
+alive. For the `onEnd` handler of a job, a `.lock` or `.lock.break` whose record has that job's
+`jobId` as `job` is also dead: the job's worker has exited.
+
+Before each rename of a write, and before each removal that a write makes, the holder reads
+`.lock`; when it does not hold the holder's record byte for byte, the hold is lost.
 
 While `.lock` is alive, the taker checks it again at intervals of at most 50 ms, until it takes
 the lock or its wait ends:
 
-| Taker                                     | Wait ends                                                                                             |
-| ----------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| A call                                    | At its stage's bound ([deadline, cancellation and size cap](#timeout-and-cap))                        |
-| A task, for its last write after an abort | At its `stop` bound ([task](#reformat-task))                                                          |
-| A task, for any other read or write       | When its signal aborts or its budget is reached, which ends it by that case of [task](#reformat-task) |
-| The `onEnd` handler                       | Twice `lockLease` after it began to wait                                                              |
+| Taker                               | Wait ends                                                                                             |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| A call                              | At its stage's bound ([deadline, cancellation and size cap](#timeout-and-cap))                        |
+| A task, for its last write          | At its `stop` bound, counted from the abort, the budget, or the failure ([task](#reformat-task))      |
+| A task, for any other read or write | When its signal aborts or its budget is reached, which ends it by that case of [task](#reformat-task) |
+| The `onEnd` handler                 | Twice `lockLease` after it began to wait                                                              |
 
 A call whose wait ends fails as its stage does. A task's last write and the `onEnd` write whose
 wait ends fail, with the reason
@@ -566,9 +567,9 @@ removal that fails adds, for a call, the notice
 `notify`, as its write failure is reported ([task](#reformat-task)). The lock it left dies by
 the lease.
 
-A hold fails when its record cannot be written, when its link fails for a reason other than an
-existing `.lock`, and when a dead `.lock` or `.lock.break` cannot be removed; it is lost as
-stated above. A failed or lost hold fails a call with the tool error
+A hold fails when `.lock` cannot be created for a reason other than its existence, when the
+record cannot be written into the `.lock` it created, after which the taker removes that
+`.lock`, and when a dead `.lock` or `.lock.break` cannot be removed; it is lost as stated above. A failed or lost hold fails a call with the tool error
 `WebFetch: cannot lock the cache entry <absolute entry path>: <reason>`, `<reason>` being the
 error's message, or `the lock was lost`, and a task's read or write as a failed write with that
 reason ([task](#reformat-task)). Work whose hold is lost starts no further rename.
@@ -1359,10 +1360,11 @@ Each `meta.json` write of a task first reads the entry's `reformat`. When it is 
 nothing more. A signal aborted with the cause text `the extraction was replaced by a newer fetch`
 also means the entry was replaced.
 
-The stop bound of a task is 700 ms (`stop`) after its signal aborted, below pi-dent's stop grace.
-The task's last write after an abort, its waits for its thread's turn and for the lock included
-([entry lock](#entry-lock)), MUST have ended by then; a write not done by then fails, and `run`
-returns.
+The stop bound of a task is 700 ms (`stop`) after its signal aborted, its budget was reached, or
+its failure (a failed write, or anything else thrown), whichever came first; after an abort it is
+below pi-dent's stop grace. The task's last write, its waits for its thread's turn and for the
+lock included ([entry lock](#entry-lock)), MUST have ended by then; a write not done by then
+fails, and `run` returns.
 
 The task ends in the first of these ways that applies ([progress and settlement](#reformat-progress)).
 In all but the first three it aborts its completions, whose chunks stay `pending`, and the chunk
@@ -1380,8 +1382,9 @@ files written stay, so a later call with `action` `reformat` resumes from them:
 | pi-dent terminates the job's worker, or the worker fails or exits before `run` returns | The `onEnd` write (below)                                                                                       | by pi-dent  |
 | The process dies                                                                       | None: `running` until orphaned ([reuse and resume](#reuse))                                                     | not settled |
 
-The `onEnd` handler of a job runs on the main thread. First, when `.lock` holds a record whose
-`job` is the job input's `jobId`, it breaks that lock at once ([entry lock](#entry-lock)). Then,
+The `onEnd` handler of a job runs on the main thread. First, when `.lock.break` or `.lock` holds
+a record whose `job` is the job input's `jobId`, it breaks that file at once, `.lock.break`
+first ([entry lock](#entry-lock)). Then,
 when `started` is `true` and no task runs for the entry ([reuse and resume](#reuse)), it takes
 the entry's lock, checks again that no task runs for the entry, and, when `reformat` is `running`
 with the job input's `model`, `sourceSha256` and `pid`, writes `meta.json` with `state`
@@ -1684,8 +1687,9 @@ for that. They MUST cover:
   `running` entry of this process's `pid` with no task running for it is resumed at once;
 - unexpected answers: a `find` and a `cancel` answered `{ ok: false, error }`, with a wrong
   shape, and a `cancel` answered `cancelled` `false`, each the tool error, with no `register`;
-- stop bound: a last write whose lock is held past `stop` fails with the held-lock reason, and
-  the task returns by `stop`;
+- stop bound: a last write after an abort, and one after the budget is reached, whose lock is
+  held for less than `stop` waits and succeeds, and one whose lock is held past `stop` fails
+  with the held-lock reason, the task returning by `stop`;
 - standalone, at most 4 completions running at once, over 9 chunks of one task and over two
   tasks, the `chunk` limit counted from each completion's place; more than 32 chunks all sent;
 - progress: after each settled chunk, its chunk file exists, `meta.json` shows the new counts and
@@ -1753,9 +1757,9 @@ released; holds asked for by two extension instances in one thread granted in or
 asked for within the same call's hold, part of it; a standalone task's first read waiting for
 the decision hold, which ends when `run` has returned its promise; a `.lock` not renewed for
 `lockLease`, one that does not parse, and a `.lock.break` not renewed, each taken over; a
-holder whose `.lock` another record replaced, losing its hold and starting no further rename;
-the holder record's fields; and leftover `.tmp` and `.lock-<token>` files removed by the next
-write. A lock test MUST start a real `Worker` that loads the lock module through `jiti` and
+holder whose `.lock` another record replaced between two renames of a write, losing its hold
+before the next rename; a `.lock` created but left empty, judged by the lease; an `onEnd` breaking a `.lock.break` of its `jobId` at once; the holder
+record's fields; and leftover `.tmp` files removed by the next write. A lock test MUST start a real `Worker` that loads the lock module through `jiti` and
 takes, renews and releases one entry's lock in a loop while the test's thread does the same, and
 assert that no two holds overlap; and terminate a `Worker` that holds the lock, which the test's
 thread then takes after `lockLease`.
@@ -1788,10 +1792,18 @@ thread then takes after `lockLease`.
 - A BOM is not considered in character decoding.
 - Two calls for one URL at once both fetch, and the later write replaces the earlier.
 - The lease of the [entry lock](#entry-lock) compares a file's modification time with the
-  taker's clock: on a shared or network file system whose clocks differ from the taker's, a live
+  taker's clock: on a shared or network file system whose clocks differ from the taker's, and on
+  one machine whose clock steps (an NTP correction of more than `lockLease`, for example), a live
   lock can be judged dead, or a dead one alive for longer than `lockLease`. A holder that cannot
-  renew for `lockLease`, its event loop blocked for example, loses its lock to another taker and
-  learns of it only at its next renewal or release, so the two can write the entry in between.
+  renew for `lockLease`, its event loop blocked for example, loses its lock to another taker; its
+  check before each rename narrows the time in which both write the entry to that between the
+  check and the rename.
+- Removing a dead `.lock.break` is serialized by nothing: two breakers that judged one dead
+  `.lock.break` at once, after a breaker died while breaking, can have one remove the
+  `.lock.break` the other has just taken, and both can then go on to break and take `.lock`. The
+  holder that lost `.lock` learns of it at its next check before a rename, or its next renewal,
+  at most `lockRefresh` later; a read or a rename it makes before that can overlap the other
+  holder's.
 - A call that waits for the lock of a holder that died, other than a job whose `onEnd` breaks
   it, waits up to `lockLease`, and fails in its stage when that stage's bound comes first, as
   `cache`'s `idle` bound of 10 s can.
