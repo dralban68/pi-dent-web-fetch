@@ -1393,7 +1393,10 @@ and `status` is `failed`, the job could not start, and the entry is unchanged. W
 registered the job had a UI, the extension MUST send through `notify` at level `warning`
 `pi-dent-web-fetch: <result>` for a job that could not start, and
 `pi-dent-web-fetch: Cannot record the interrupted state in <absolute path of meta.json>: <reason>.`
-when the handler's write fails.
+when the handler's write fails. When that call had no UI, the promise the handler returns MUST
+reject, once the handler is done, with an error whose message is the texts it would have sent
+through `notify`, each without its `pi-dent-web-fetch: ` prefix, one per line, so that pi-dent
+reports its diagnostic ([pi-dent extension task API]); with nothing to report, it fulfils.
 
 ### 7.8 Progress and settlement {#reformat-progress}
 
@@ -1430,7 +1433,8 @@ applies:
 `report` in `meta.json` ([entry layout](#entry-layout)) is this text, written by the task's last
 write; standalone it is the only place the text goes. When a standalone task's last write fails
 and the call that started it had a UI, the extension MUST send the text's first line through
-`notify` at level `warning`, as `pi-dent-web-fetch: <first line>`.
+`notify` at level `warning`, as `pi-dent-web-fetch: <first line>`; when that call had no UI, it
+MUST emit that text as a process warning (`process.emitWarning`).
 
 A call for the URL, with either `action`, shows the entry's state in its `Reformat:` line
 ([text](#result-text)) and `details.reformat`. A call that returns the state `interrupted` and
@@ -1824,7 +1828,7 @@ thread then takes after `lockLease`.
   dependency logs among them, reach the task's rows as progress lines, and can push the task's
   own lines out under pi-dent's progress cap.
 - Standalone, a task cannot be cancelled by the user, its result text goes to `report`
-  only, reaches nobody when the last write fails in a session without a UI, and it uses the call's `modelRegistry` after that
+  only, reaches only a process warning when the last write fails in a session without a UI, and it uses the call's `modelRegistry` after that
   call returned, for which the host states no lifetime.
 - The host's documentation does not say that it awaits `session_shutdown` handlers, or for how
   long; its version 1.5.2 awaits them. Under a host that does not, a standalone task's
