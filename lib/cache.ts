@@ -415,6 +415,12 @@ export interface EntryWrite {
    * and removes the chunk files.
    */
   readonly fromFetch?: boolean;
+  /**
+   * A 304's write (specs/web-fetch.md#freshness): the entry it revalidates. When `meta.json` no
+   * longer has its `fetchedAt`, `contentSha256` and `fileSha256`, the write writes nothing and
+   * returns the entry on disk as `replaced`.
+   */
+  readonly revalidates?: Meta;
 }
 
 export interface WriteOutcome {
@@ -424,6 +430,8 @@ export interface WriteOutcome {
   readonly content: string;
   /** What the call reports, e.g. a stored file that could not be removed (specs/web-fetch.md#writing). */
   readonly notices: readonly string[];
+  /** The entry another write left in place of the one a 304 revalidates; nothing was written. */
+  readonly replaced?: Entry;
 }
 
 /**
@@ -465,6 +473,23 @@ export async function writeEntryFiles(
   // One turn covers the renames and what the write removes after them, so no other turn of the entry
   // can rename a stored file into the path this write is about to clear (specs/web-fetch.md#writing).
   return withEntryTurn(paths.dir, async () => {
+    if (entry.revalidates !== undefined) {
+      const latest = await readEntryFiles(paths);
+      if (typeof latest === "string") {
+        throw new CacheWriteError(paths.dir, "the entry changed during revalidation", {
+          renamed: false,
+          cut: false,
+        });
+      }
+      const was = entry.revalidates;
+      if (
+        latest.meta.fetchedAt !== was.fetchedAt ||
+        latest.meta.contentSha256 !== was.contentSha256 ||
+        latest.meta.fileSha256 !== was.fileSha256
+      ) {
+        return { meta: latest.meta, content: latest.content, notices, replaced: latest };
+      }
+    }
     const { write, dropChunks } =
       entry.fromFetch === true
         ? await mergeLatest(paths, entry)

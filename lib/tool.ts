@@ -796,8 +796,11 @@ async function fetchAndStore(
       content: previous.content,
       meta,
       fromFetch: true,
+      revalidates: previous.meta,
     });
     notices.push(...written.notices);
+    // specs/web-fetch.md#freshness: another write replaced the entry; it is served as it is.
+    if (written.replaced !== undefined) return { entry: written.replaced, status: "cached" };
     return {
       entry: { meta: written.meta, extracted: previous.extracted, content: written.content },
       status: "revalidated",

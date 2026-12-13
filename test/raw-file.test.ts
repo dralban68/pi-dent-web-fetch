@@ -7,9 +7,16 @@ import { join } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
 
-import { sha256Bytes } from "../lib/cache.ts";
+import { sha256, sha256Bytes } from "../lib/cache.ts";
 import { WebFetchSchema } from "../lib/tool.ts";
-import { call, resultText, startServer, tempDir, type TestServer } from "./helpers.ts";
+import {
+  call,
+  resultText,
+  startServer,
+  tempDir,
+  type CallOptions,
+  type TestServer,
+} from "./helpers.ts";
 
 /** "café" in ISO-8859-1: the raw file keeps these bytes, never their UTF-8 form. */
 const CAFE = Buffer.from([0x63, 0x61, 0x66, 0xe9]);
@@ -136,11 +143,15 @@ test("details: each field for fetched, cached and revalidated", async (t) => {
   assert.equal(meta.etag, '"v2"');
 });
 
-/** An entry fetched from `/doc`, then `/doc` answering with `next` for the refetch. */
+/**
+ * An entry fetched from `/doc`, then `/doc` answering with `next` for the refetch; `options` are
+ * those of the refetch, and `during` runs while it is pending.
+ */
 async function staleAfter(
   t: test.TestContext,
   next: (server: TestServer) => void,
-  limits: { deadline?: number; backoff?: number } = { backoff: 5 },
+  options: CallOptions = { limits: { backoff: 5 } },
+  during: () => Promise<void> = async () => {},
 ) {
   const server = await startServer(t);
   server.route("/doc", (_req, res) => feed(res, '"v1"'));
@@ -148,7 +159,16 @@ async function staleAfter(
   const url = `${server.origin}/doc`;
   const first = await call(cwd, { url });
   next(server);
-  const stale = await call(cwd, { url, refresh: true }, { limits });
+  const pending = call(cwd, { url, refresh: true }, options);
+  // A call that settles before `during` is done fails the assertions below instead of hanging.
+  await Promise.race([
+    during(),
+    pending.then(
+      () => {},
+      () => {},
+    ),
+  ]);
+  const stale = await pending;
   assert.equal(stale.details.status, "stale");
   assert.equal(stale.details.fetchedAt, first.details.fetchedAt);
   assert.equal(stale.details.rawPath, first.details.rawPath);
@@ -167,16 +187,34 @@ async function staleAfter(
 // specs/web-fetch.md#details: on `stale`, `error` states the failure.
 test("details: stale after a 503 then a connection reset", async (t) => {
   let count = 0;
-  // The second retry's wait (at least 3 × backoff) would end past the deadline: 2 attempts.
+  // With a deadline of 3 × backoff, the second retry's wait (at least 3 × backoff) would end past
+  // it, and the first (below 1.5 × backoff) is allowed: 2 attempts. A faked clock ends the first
+  // wait, so the real time the call takes does not count against it.
+  const backoff = 10_000;
+  let atRetry: () => void = () => {};
+  const waiting = new Promise<void>((reached) => {
+    atRetry = reached;
+  });
+  const onUpdate = (update: unknown) => {
+    if ((update as { details: { stage: string } }).details.stage === "retry") atRetry();
+  };
   const { stale, error } = await staleAfter(
     t,
-    (server) =>
+    (server) => {
       server.route("/doc", (_req, res) => {
         count += 1;
         if (count === 1) res.writeHead(503).end();
         else res.socket?.destroy();
-      }),
-    { deadline: 1200, backoff: 400 },
+      });
+      t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+    },
+    { limits: { deadline: 3 * backoff, backoff }, onUpdate },
+    async () => {
+      await waiting;
+      // The wait is armed once the stage's work starts, after its progress update.
+      await new Promise((later) => setImmediate(later));
+      t.mock.timers.tick(1.5 * backoff);
+    },
   );
   assert.equal(stale.httpStatus, null);
   assert.equal(error.code, "ECONNRESET");
@@ -295,6 +333,136 @@ test("freshness: maxAgeHours 0 refetches every call, without a validator", async
     assert.equal(server.requests[n]?.headers["if-none-match"], undefined);
     assert.equal(server.requests[n]?.headers["if-modified-since"], undefined);
   }
+});
+
+// specs/web-fetch.md#freshness, specs/web-fetch.md#writing: a 304 whose entry another write
+// replaced writes nothing and serves the newer entry, unchanged, as `cached`.
+test("freshness: a 304 arriving after a concurrent 200 replaced the entry serves the newer entry cached", async (t) => {
+  const server = await startServer(t);
+  let version = 1;
+  let release: () => void = () => {};
+  const held = new Promise<void>((done) => {
+    release = done;
+  });
+  let asked: () => void = () => {};
+  const conditional = new Promise<void>((done) => {
+    asked = done;
+  });
+  server.route("/feed", (req, res) => {
+    if (req.headers["if-none-match"] === '"v1"') {
+      asked();
+      void held.then(() => res.writeHead(304).end());
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json", etag: `"v${version}"` });
+    res.end(JSON.stringify({ version }));
+  });
+  const cwd = await tempDir(t);
+  const url = `${server.origin}/feed`;
+  await call(cwd, { url });
+  const revalidating = call(cwd, { url, maxAgeHours: 0 });
+  await conditional;
+  version = 2;
+  const replaced = await call(cwd, { url, refresh: true });
+  const dir = join(replaced.details.absolutePath, "..");
+  const before = await readFile(join(dir, "meta.json"), "utf8");
+  release();
+  const late = await revalidating;
+  assert.equal(late.details.status, "cached");
+  assert.equal(late.details.etag, '"v2"');
+  assert.equal(late.details.fetchedAt, replaced.details.fetchedAt);
+  assert.equal(late.details.httpStatus, null);
+  assert.equal(late.details.attempts, 1);
+  assert.equal(await readFile(join(dir, "meta.json"), "utf8"), before, "nothing was written");
+  assert.equal(await readFile(join(dir, "file.json"), "utf8"), '{"version":2}');
+  assert.ok((await readFile(join(dir, "content.md"), "utf8")).includes('"version":2'));
+  assert.ok(resultText(late).includes('{"version":2}'), "the call serves the newer entry");
+  const next = await call(cwd, { url });
+  assert.equal(next.details.status, "cached");
+  assert.equal(next.details.etag, '"v2"');
+});
+
+// specs/web-fetch.md#freshness: another process's write is seen by its hashes, whatever its fetchedAt.
+for (const changed of ["content.md", "file.json"] as const) {
+  test(`freshness: a 304 arriving after another write replaced ${changed} with the same fetchedAt serves it cached`, async (t) => {
+    const server = await startServer(t);
+    let release: () => void = () => {};
+    const held = new Promise<void>((done) => {
+      release = done;
+    });
+    let asked: () => void = () => {};
+    const conditional = new Promise<void>((done) => {
+      asked = done;
+    });
+    server.route("/feed", (req, res) => {
+      if (req.headers["if-none-match"] === undefined) {
+        res.writeHead(200, { "content-type": "application/json", etag: '"v1"' });
+        return void res.end('{"version":1}');
+      }
+      asked();
+      void held.then(() => res.writeHead(304).end());
+    });
+    const cwd = await tempDir(t);
+    const url = `${server.origin}/feed`;
+    const first = await call(cwd, { url });
+    const dir = join(first.details.absolutePath, "..");
+    const late = call(cwd, { url, maxAgeHours: 0 });
+    await conditional;
+    const metaPath = join(dir, "meta.json");
+    const meta = JSON.parse(await readFile(metaPath, "utf8"));
+    if (changed === "content.md") {
+      const text = '{"version":"edited"}';
+      await writeFile(join(dir, "content.md"), text);
+      meta.contentSha256 = sha256(text);
+      meta.extractedSha256 = meta.contentSha256;
+    } else {
+      const bytes = Buffer.from('{"version":"edited"}');
+      await writeFile(join(dir, "file.json"), bytes);
+      meta.fileSha256 = sha256Bytes(bytes);
+      meta.fileBytes = bytes.length;
+      meta.bytes = bytes.length;
+    }
+    await writeFile(metaPath, JSON.stringify(meta));
+    release();
+    const result = await late;
+    assert.equal(result.details.status, "cached");
+    assert.equal(result.details.fetchedAt, first.details.fetchedAt);
+    assert.equal(await readFile(metaPath, "utf8"), JSON.stringify(meta), "nothing was written");
+  });
+}
+
+test("freshness: a 304 arriving after a concurrent 304 revalidated the entry serves it cached", async (t) => {
+  const server = await startServer(t);
+  let release: () => void = () => {};
+  const held = new Promise<void>((done) => {
+    release = done;
+  });
+  let asked: () => void = () => {};
+  const conditional = new Promise<void>((done) => {
+    asked = done;
+  });
+  let conditionals = 0;
+  server.route("/feed", (req, res) => {
+    if (req.headers["if-none-match"] === undefined) return void feed(res, '"v1"');
+    conditionals += 1;
+    if (conditionals === 1) {
+      asked();
+      // The held 304 carries no ETag: written, it would bring back the entry's "v1".
+      void held.then(() => res.writeHead(304).end());
+    } else res.writeHead(304, { etag: '"v2"' }).end();
+  });
+  const cwd = await tempDir(t);
+  const url = `${server.origin}/feed`;
+  await call(cwd, { url });
+  const late = call(cwd, { url, maxAgeHours: 0 });
+  await conditional;
+  const first = await call(cwd, { url, maxAgeHours: 0 });
+  assert.equal(first.details.status, "revalidated");
+  release();
+  const result = await late;
+  assert.equal(result.details.status, "cached");
+  assert.equal(result.details.etag, '"v2"');
+  assert.equal(result.details.fetchedAt, first.details.fetchedAt);
 });
 
 // specs/web-fetch.md#request-headers: `accept` on every hop and retry.
