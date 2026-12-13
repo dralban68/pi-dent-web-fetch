@@ -290,11 +290,12 @@ class ReformatJob {
 
   /**
    * Runs `work` in a hold of the entry's lock (specs/web-fetch.md#entry-lock), whose wait ends when
-   * `signal` fires. A failed or lost hold fails as a write with its reason.
+   * `signal` fires; with `read`, it takes no lock when the entry directory does not exist. A failed
+   * or lost hold fails as a write with its reason.
    */
-  private async hold<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  private async hold<T>(work: () => Promise<T>, signal: AbortSignal, read = false): Promise<T> {
     try {
-      return await withEntryLock(this.paths.dir, work, { signal });
+      return await withEntryLock(this.paths.dir, work, { signal, read });
     } catch (error) {
       if (!(error instanceof EntryLockError)) throw error;
       throw new CacheWriteError(error.dir, error.reason, { renamed: false, cut: false });
@@ -307,28 +308,35 @@ class ReformatJob {
    */
   private async begin(): Promise<void> {
     const { sourceSha256, pid, model } = this.input;
-    const proceed = await this.hold(async () => {
-      const entry = await readEntry(this.paths);
-      if (typeof entry === "string" || entry.meta.extractedSha256 !== sourceSha256) {
-        throw new EntryReplaced();
-      }
-      const reformat = entry.meta.reformat;
-      if (reuses(reformat, model, sourceSha256) && reformat !== null) {
-        this.end({ kind: "nothing", meta: reformat });
-        return false;
-      }
-      if (runsElsewhere(reformat, pid)) {
-        this.end({ kind: "other", model: reformat.model });
-        return false;
-      }
-      this.chunks = splitChunks(entry.extracted, chunkBudget(this.input.maxTokens));
-      this.chunkShas = this.chunks.map((chunk) => sha256(chunk.text));
-      this.texts = Array.from({ length: this.chunks.length });
-      this.parts = await Promise.all(this.chunks.map((chunk, index) => this.initial(chunk, index)));
-      await this.write(entry, "running");
-      this.wrote = true;
-      return true;
-    }, this.stop.signal);
+    const proceed = await this.hold(
+      async () => {
+        const entry = await readEntry(this.paths);
+        if (typeof entry === "string" || entry.meta.extractedSha256 !== sourceSha256) {
+          throw new EntryReplaced();
+        }
+        const reformat = entry.meta.reformat;
+        if (reuses(reformat, model, sourceSha256) && reformat !== null) {
+          this.end({ kind: "nothing", meta: reformat });
+          return false;
+        }
+        if (runsElsewhere(reformat, pid)) {
+          this.end({ kind: "other", model: reformat.model });
+          return false;
+        }
+        this.chunks = splitChunks(entry.extracted, chunkBudget(this.input.maxTokens));
+        this.chunkShas = this.chunks.map((chunk) => sha256(chunk.text));
+        this.texts = Array.from({ length: this.chunks.length });
+        this.parts = await Promise.all(
+          this.chunks.map((chunk, index) => this.initial(chunk, index)),
+        );
+        await this.write(entry, "running");
+        this.wrote = true;
+        return true;
+      },
+      this.stop.signal,
+      // The start check reads first: an entry directory that is gone was replaced, and is not created.
+      true,
+    );
     if (!proceed) return;
     this.report();
     if (!this.parts.includes("pending")) {
