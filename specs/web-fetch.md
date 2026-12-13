@@ -886,6 +886,10 @@ that throws or exits on its own after it was ready fails the call with the tool 
 and that of a worker stopped at its bound instead. Data text ([data text](#data-text)) needs no
 worker.
 
+Extraction, fallback and PDF workers MUST start without inheriting the host's `process.execArgv`.
+In particular, launching the host with `--input-type=module` MUST NOT force extraction into the
+host thread.
+
 The tool starts each worker from its entry ([package](#package)), which MUST post the message
 `{ "type": "ready" }` once the modules of its work have loaded, before any other message: for
 the PDF worker PDF.js included, for the extraction worker the HTML pipeline included, for a
