@@ -151,7 +151,7 @@ export function startWorker(
   if (known !== undefined) return { unavailable: known };
   let worker: Worker;
   try {
-    worker = new Worker(entry, { workerData: options.workerData });
+    worker = new Worker(entry, { execArgv: [], workerData: options.workerData });
   } catch (error) {
     const reason = errorMessage(error);
     unavailableEntries.set(key, reason);
