@@ -25,8 +25,9 @@ cannot steer the agent into the local network.
 - **JSON, CSV and XML** are kept as cleaned text, their structure intact. They and plain text are
   never reformatted.
 - **Raw body:** every fetch also stores the body byte for byte (gzip removed, no charset
-  conversion) as `file.<ext>`: `file.rss`, `file.json`, `file.html` and so on. The result's `Raw:`
-  line and `details.rawPath` name it, so a script parses a feed as served, even from cache.
+  conversion) as `file.<ext>`: `file.rss`, `file.json`, `file.html` and so on. Only
+  `details.rawPath` names it, never the text the model reads, since raw HTML is unsanitized; a
+  script parses a feed as served, even from cache.
 - **Anything else** is saved unchanged as `file.<ext>` in the cache entry; the result gives its
   path, type and size, never its bytes. A **PDF** is saved too, and its text extracted, one
   `## Page n` section per page, without invisible, sub-1 pt or off-page text.
@@ -36,10 +37,14 @@ cannot steer the agent into the local network.
   if a refetch fails, the old copy is served as `stale`. A non-2xx answer is never cached.
 - **Retries:** a reset or refused connection, a DNS hiccup, a request without answer, and HTTP
   429, 502, 503 or 504 are retried twice, about 0.5 s then 1.5 s apart, honouring `Retry-After`
-  within the call's timeout. Errors name the cause (`ECONNRESET: …`) and the attempts made.
-- **For scripts:** `details` carries `status`, `url` (final), `httpStatus`, `contentType`,
-  `contentPath`, `rawPath`, `etag`, `lastModified` and `attempts`, so nothing needs parsing from
-  the text.
+  within the call's timeout. Errors name the cause (`ECONNRESET: …`), the attempts made and a
+  `Retry-After` the call could not wait for.
+- **For scripts:** `details` carries `status`, `url` (final), `requestedUrl`, `httpStatus`,
+  `contentType`, `contentPath`, `rawPath`, `etag`, `lastModified`, `attempts` and, on `stale`,
+  `error` (`message`, `code`, `httpStatus`, `attempts`, `retryAfter`), so nothing needs parsing
+  from the text. Treat `stale` as a failed poll.
+- **Breaking in 0.5.0:** `details.url` is now the final URL; the URL as given moved to
+  `details.requestedUrl`. `details.finalUrl` is unchanged.
 - **Reformat (optional, off by default):** a second model fixes the Markdown's structure; a chunk
   is accepted only when a check proves its text, code and links unchanged. It runs only when a
   call passes `"action": "reformat"`; `web.reformatModel` just names the model. The call fetches

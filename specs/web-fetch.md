@@ -234,7 +234,8 @@ task's budget ([task](#reformat-task)), and bounds no stage of the call. `idle` 
 fetch over all hops and attempts has no budget of its own: it ends at the deadline.
 Everything a call does before it returns belongs to a stage.
 
-A deadline, or a task's budget ([task](#reformat-task)), further away than 2147483647 ms, the
+A deadline, a task's budget ([task](#reformat-task)) or a retry wait ([retries](#retries))
+further away than 2147483647 ms, the
 longest delay a timer takes, MUST be awaited in steps of at most that length, so that it fires at
 its time and not before.
 
@@ -284,8 +285,8 @@ before the body is read. On the first byte past the cap the tool stops reading a
 
 A final status other than 200–299 and that 304 always fails the call: the tool MUST NOT write the
 response's body or headers to the cache entry, nor return them in a result. With an entry, the
-call serves the [stale copy](#stale-copy), whose `details.httpStatus` ([details](#details)) is
-that status.
+call serves the [stale copy](#stale-copy), whose `details.error` ([details](#details)) holds the
+error and that status.
 
 A network error (connection refused, reset, TLS failure, unknown `Content-Encoding`) is the tool
 error `WebFetch: fetching <hop URL> failed: <reason>`. Of the error and the errors reached through
@@ -295,10 +296,11 @@ error of that chain. The code of a network or resolution error is the `code` fou
 
 ### 3.8 Retries {#retries}
 
-An attempt is one run of the hops of a fetch, from the request of the canonical URL to the end of
-the last hop's body; a retry is a new attempt, starting again from the canonical URL, its address
-guard, its redirect count and, for a revalidation, its validators. A call makes at most 3
-attempts: while it has made fewer, it MUST make a retry after an attempt that failed with one of:
+An attempt is one run of the hops of a fetch: it starts when [address guard](#address-guard)
+checks the canonical URL's host, and ends with the last hop's body or with the attempt's failure.
+A retry is a new attempt, starting again from the canonical URL, its address guard, its redirect
+count and, for a revalidation, its validators. A call makes at most 3 attempts: while it has made
+fewer, it MUST make a retry after an attempt that failed with one of:
 
 - a resolution or network error ([address guard](#address-guard), [responses](#responses)) of
   code `ECONNRESET`, `ECONNREFUSED`, `ETIMEDOUT`, `EAI_AGAIN` or `EPIPE`;
@@ -311,18 +313,24 @@ error of code `ENOTFOUND`, a refusal of [address guard](#address-guard), a TLS c
 error, a 4xx status other than 429, every error of [redirects](#redirects) and the size cap. A
 failed response's body is discarded and its connection closed.
 
+> Note (non-normative): so a body that stalls after its first byte, a resolution that passes its
+> bound and a 500 are not retried.
+
 Before retry `<n>` (1 or 2) the call waits, in the `retry` stage, `backoff` × 3^(`<n>` − 1) ×
 a random factor of at least 1 and below 1.5; `backoff` is 500 ms. When the failed response
-carried a `Retry-After` header holding a number of seconds (digits only) or an HTTP date
-([RFC 9110], Section 10.2.3), the wait is the larger of that delay (for a date, the date minus
-the current time, at least 0) and the backoff; another `Retry-After` value is ignored. The call
-MUST NOT make a retry whose wait would end at or after the deadline: it fails with the last
-attempt's error instead.
+carried a valid `Retry-After` header ([RFC 9110], Section 10.2.3), its delay is a number of
+seconds (digits only), or an HTTP date in the IMF-fixdate form ([RFC 9110], Section 5.6.7)
+minus the current time, at least 0, rounded up to whole seconds; another value, the obsolete
+date forms included, is not valid and is ignored. The wait is then the larger of that delay and
+the backoff. The call MUST NOT make a retry whose wait would end at or after the deadline: it
+fails with the last attempt's error instead.
 
-When a call that made more than one attempt fails with an error of [address guard](#address-guard)
-to this section, the timeout error of `resolve`, `request`, `body` or `retry` included, the error
-ends in
-` (after <n> attempts)`, `<n>` being the attempts made. `WebFetch: cancelled` has no suffix.
+When a call fails with an error of [address guard](#address-guard) to this section, the timeout
+error of `resolve`, `request`, `body` or `retry` included, the error ends in ` (<parts>)` when
+there is at least one part, the parts joined by `; ` in this order: `after <n> attempts`, when
+the call made more than one attempt, `<n>` being the attempts made; and `Retry-After <s> s`,
+when the last attempt's failed response carried a valid `Retry-After`, `<s>` being its delay in
+seconds. `WebFetch: cancelled` has no suffix.
 
 ### 3.9 Character decoding {#character-decoding}
 
@@ -427,8 +435,8 @@ The entry holds these files, the first three in UTF-8:
 | `fetchedAt`       | string         | Time of the last successful fetch or revalidation, ISO 8601 UTC with milliseconds (`YYYY-MM-DDTHH:mm:ss.sssZ`)  |
 | `status`          | number         | Final HTTP status of the fetch that produced the extraction                                                     |
 | `contentType`     | string         | That response's `Content-Type` value as received                                                                |
-| `etag`            | string or null | That response's `ETag`                                                                                          |
-| `lastModified`    | string or null | That response's `Last-Modified`                                                                                 |
+| `etag`            | string or null | That response's `ETag`, or a later 304's ([freshness](#freshness))                                              |
+| `lastModified`    | string or null | That response's `Last-Modified`, or a later 304's ([freshness](#freshness))                                     |
 | `accept`          | string         | The `Accept` value of that fetch's requests ([request headers](#request-headers))                               |
 | `title`           | string or null | [title](#title)                                                                                                 |
 | `bytes`           | number         | Body size per [deadline, cancellation and size cap](#timeout-and-cap)                                           |
@@ -528,11 +536,12 @@ that holds a raw file ([raw file](#raw-file)) and whose `accept` equals the call
 - An entry younger than `maxAgeHours` hours (strictly) is a fresh entry: it is served with status
   `cached`, and the call MUST make no resolution and no request.
 - Any other entry is revalidated: the request carries the validators of [request headers](#request-headers). A 304 rewrites
-  `meta.json` with only `fetchedAt` changed, and the entry is served with status `revalidated`. A
-  200–299 response replaces the entry, with status `fetched`.
-
-With `maxAgeHours` 0 no entry is fresh: every call revalidates, with a conditional request when
-the entry has a validator, else with a request without one whose response replaces the entry.
+  `meta.json` with `fetchedAt` changed, and `etag` and `lastModified` each replaced by the 304's
+  `ETag` and `Last-Modified` when it carries that header, and nothing else changed; the entry is
+  served with status `revalidated`. A 200–299 response replaces the entry, with status `fetched`.
+- With `maxAgeHours` 0 no such entry is fresh: every such call revalidates, with a conditional
+  request when the entry has a validator, else with a request without one, whose 200–299
+  response replaces the entry.
 
 With `refresh` `true`, the request carries no validator and its response replaces the entry. A
 call with no entry, with an entry holding no raw file, or with an entry whose `accept` differs
@@ -701,8 +710,9 @@ letters and digits after the last `.` of the last path segment, lowercased, when
 
 The stored name MUST NOT depend on a server-supplied filename: a `Content-Disposition` value and
 the URL's file name beyond its extension are never used for the path and never reach `meta.json`
-or the result. `meta.json` records the stored name in `fileName` and its size in bytes in
-`fileBytes`; `bytes` ([deadline, cancellation and size cap](#timeout-and-cap)) and `fileBytes` are then equal. The body never enters the model
+or the result. An entry stores a file when the media type of its `contentType` has the handling
+of a stored file ([content types](#content-types)); its raw file ([raw file](#raw-file)) is then
+the stored file, and `fileName` and `fileBytes` of `meta.json` name it. The body never enters the model
 context: the result names the file, its media type, its size and the status ([text](#result-text)). The notice of
 [title](#title) for an empty extraction is not added for a stored file: the result's `File:` lines
 say where the body went, and [PDF](#pdf) states the notices of a PDF.
@@ -854,7 +864,7 @@ The fallback applies no rule of [hidden elements](#hidden-elements) ([known limi
 
 ### 5.11 Raw file {#raw-file}
 
-Every fetch whose final status is 200–299 MUST store the body in the entry as the raw file
+Every fetch that writes the entry ([writing](#writing)) MUST store the body in it as the raw file
 `file.<ext>`: the bytes after content decoding
 ([deadline, cancellation and size cap](#timeout-and-cap)), with no character decoding, text
 cleaning or sanitizing, whatever the kind. For a text kind, `<ext>` is the value the media type
@@ -873,8 +883,9 @@ gives in this map; for any other kind the raw file is the stored file, named per
 | `application/rss+xml`                       | `rss`   |
 | `application/atom+xml`                      | `atom`  |
 
-The raw file of a text kind is not sanitized, so the result names it ([text](#result-text)) and
-never previews it; its extraction is `content.md`. A 304 leaves the raw file unchanged
+The raw file of a text kind is not sanitized, so the result's text part neither names nor
+previews it ([text](#result-text)): only `details.rawPath` ([details](#details)) gives its path,
+and its extraction is `content.md`. A 304 leaves the raw file unchanged
 ([freshness](#freshness)).
 
 > Note (non-normative): a script reads the raw file to parse a feed or a JSON document exactly as
@@ -1360,7 +1371,6 @@ Absolute path: <absolute path of content.md>
 File: <display path of the stored file> (<fileBytes> bytes)
 Absolute file: <absolute path of the stored file>
 File type: <the stored file's Content-Type value as received>
-Raw: <display path of the raw file> (unsanitized response body)
 Extracted: <display path of extracted.md>
 Title: <title, or (none)>
 URL: <final URL>
@@ -1378,8 +1388,8 @@ Timings: <timings>
 
 The `Path:` line is present only when `content.md` is under cwd ([location](#cache-location)). The `Extracted:` line is present only when the entry holds `extracted.md`. The `File:`, `Absolute
 file:` and `File type:` lines are present only when the entry stores a file ([stored files](#stored-files)); `File:` gives
-the display path ([location](#cache-location)), so it is absolute when the file is outside cwd. The `Raw:` line is present only
-when the entry holds a raw file ([raw file](#raw-file)) and stores no file. The `Attempts:` line
+the display path ([location](#cache-location)), so it is absolute when the file is outside cwd.
+No line names the raw file of a text kind ([raw file](#raw-file)). The `Attempts:` line
 is present only when `attempts` ([details](#details)) is above 1. The `Extraction:` line is present
 only when the entry's `plainText` is `true`.
 
@@ -1414,8 +1424,9 @@ sentence the tool adds to state a fallback or a recovered problem.
 `content.md` and of the file holding the extraction, `extracted.md` or else `content.md`,
 [location](#cache-location)), `absolutePath` and `contentPath` (both the absolute path of
 `content.md`), `cacheDir` (the absolute cache directory), `url` (the final URL), `finalUrl` (the
-same value, kept for earlier consumers), `requestedUrl` (the `url` parameter as given),
-`canonicalUrl`, `title` (string or null), `fetchedAt`, `length` (number),
+same value), `requestedUrl` (the `url` parameter as given, which is `meta.json`'s `url`),
+`canonicalUrl`, `title` (string or null), `fetchedAt` (the served entry's, so on `stale` the
+time of the copy served), `length` (number),
 `previewLength` (number), `reformat` (the entry's `reformat`, [entry layout](#entry-layout)), `metaPath` (the display path of
 `meta.json`), `plainText` and `contentModel` (the entry's), `task` (null, or for a call that started or joined a task an object with `taskId`, a string, null standalone, and `joined`, a boolean), `timings` (an object with one number of milliseconds per name of the `Timings:`
 line), `notices` (array of
@@ -1425,17 +1436,33 @@ received) and `bytes` (its size, `fileBytes` of [entry layout](#entry-layout)).
 
 `details` also has, whatever the status:
 
-| Field          | Type           | Value                                                                                                     |
-| -------------- | -------------- | --------------------------------------------------------------------------------------------------------- |
-| `rawPath`      | string or null | Absolute path of the raw file ([raw file](#raw-file)); null when the entry holds none                     |
-| `contentType`  | string         | The entry's `contentType`: the `Content-Type` value received with the stored body                         |
-| `etag`         | string or null | The entry's `etag`                                                                                        |
-| `lastModified` | string or null | The entry's `lastModified`                                                                                |
-| `httpStatus`   | number or null | The status of the last response this call received that is not a redirect, a 304 included; null when none |
-| `attempts`     | number         | The attempts this call made ([retries](#retries)); 0 when it made no request                              |
+| Field          | Type           | Value                                                                                 |
+| -------------- | -------------- | ------------------------------------------------------------------------------------- |
+| `rawPath`      | string or null | Absolute path of the raw file ([raw file](#raw-file)); null when the entry holds none |
+| `contentType`  | string         | The entry's `contentType`: the `Content-Type` value received with the stored body     |
+| `etag`         | string or null | The entry's `etag`                                                                    |
+| `lastModified` | string or null | The entry's `lastModified`                                                            |
+| `httpStatus`   | number or null | Below                                                                                 |
+| `attempts`     | number         | The attempts this call started ([retries](#retries)); 0 when it started none          |
+| `error`        | object or null | On `stale`, the failure (below); null for every other status                          |
 
-For status `cached` and `revalidated` these come from the served entry like the others, so
-`rawPath` names the body stored by the fetch that produced the entry.
+`rawPath`, `contentType`, `etag` and `lastModified` come from the served entry, so for `cached`,
+`revalidated` and `stale` `rawPath` names the body stored by the fetch that produced the entry.
+`httpStatus` is, for `fetched` and `revalidated`, the status of the last attempt's final
+response (the response that is not a redirect), a 304 included; for `cached`, null; on `stale`,
+the status of the last attempt's final response when that status failed the call
+([responses](#responses)), else null.
+
+`error` has `message`, the text of the tool error the call would have failed with without the
+stale copy, the notice of [stale copy](#stale-copy) quoting the same text; `code`, the code of
+the network or resolution error that failed the last attempt ([responses](#responses)), else
+null; `httpStatus`, equal to `details.httpStatus`; `attempts`, equal to `details.attempts`; and
+`retryAfter`, the delay in seconds of the `Retry-After` of the last attempt's failed response
+when valid ([retries](#retries)), else null.
+
+> Note (non-normative): `url` held the `url` parameter as given before version 0.5.0; it now
+> holds the final URL, and the given URL moved to `requestedUrl`. A poller treats status `stale`
+> as a failed poll: its `error` says why, and its files are those of the last good fetch.
 
 ### 9.3 Rendering {#rendering}
 
@@ -1449,8 +1476,9 @@ When the update callback is present, the tool MUST call it each time a stage of
 [deadline, cancellation and size cap](#timeout-and-cap) starts, with the text `WebFetch: <stage>`
 and `details` `{ "stage": <stage>, "elapsedMs": <ms> }`, `<ms>` being the whole milliseconds since
 `execute` was called. For the `retry` stage ([retries](#retries)) the text is instead
-`WebFetch: retry <n> of 2 in <seconds> s (<cause>)` and `details` also has `retry` (`<n>`) and
-`cause`: `<seconds>` is the wait rounded to one decimal place, and `<cause>` is `HTTP <status>`,
+`WebFetch: retry <n> of <max> in <seconds> s (<cause>)` and `details` also has `retry` (`<n>`)
+and `cause`: `<max>` is the most attempts of [retries](#retries) minus 1, `<seconds>` is the
+wait rounded to one decimal place, and `<cause>` is `HTTP <status>`,
 the error's code, or `timed out in <stage>`. A reformat task reports its progress to its task row instead
 ([progress and settlement](#reformat-progress)).
 
@@ -1615,10 +1643,14 @@ progress and the settled value; they set `limits` so that each runs in under 5 s
 
 Raw file and details tests MUST cover: an RSS, an Atom, a JSON, a plain-text and an HTML body,
 each gzip-encoded and in a non-UTF-8 charset, whose raw file holds the served bytes after
-content decoding, with the extension of [raw file](#raw-file), hashed in `fileSha256`; the
-`Raw:` line, present for a text kind and absent for a stored file; each field of
-[details](#details) for `fetched`, `cached`, `revalidated` (`httpStatus` 304, `rawPath` of the
-first fetch) and `stale` (`httpStatus` of the failing response); an entry of an older version
+content decoding, with the extension of [raw file](#raw-file), hashed in `fileSha256`, and
+named by no line of the text part; an HTML entry with no `File:` line and `details.file` null;
+each field of [details](#details) for `fetched`, `cached`, `revalidated` (`httpStatus` 304,
+`rawPath` of the first fetch, and the 304's new `ETag` in `etag`) and `stale`: after a 503 then a
+connection reset (`httpStatus` null, `error.code` `ECONNRESET`, `attempts` 2), after a 404
+(`httpStatus` and `error.httpStatus` 404), after a 200 past the size cap (`httpStatus` null), and
+after a 429 with `Retry-After: 3600` (`error.retryAfter` 3600, the message's
+`Retry-After 3600 s`); `attempts` 1 after an unknown host; an entry of an older version
 with `fileName` null, fetched without validators though fresh; `maxAgeHours` 0 revalidating
 every call, with and without a validator; `accept` sent as the header on every hop and retry, an
 `accept` differing from the entry's fetched without validators though fresh, and each refused
@@ -1629,7 +1661,9 @@ text and `text/plain`.
 Retry tests MUST set `backoff` through the seam and cover: a 503, then a 200, served `fetched`
 with `attempts` 2, the `Attempts:` line and one retry progress update; three 503s failing with
 `WebFetch: HTTP 503 from <final URL> (after 3 attempts)`; a 429 with `Retry-After: 1` waiting at
-least 1 s, and one whose `Retry-After` ends past the deadline failing after one attempt; a
+least 1 s, one with an IMF-fixdate, one with an asctime date ignored, and one whose
+`Retry-After` ends past the deadline failing after one attempt; a wait above 2147483647 ms,
+under a faked clock, not ended early; a
 connection reset, then a 200; a hop that sends no headers past `request`, then a 200; a redirect
 followed by a 503, retried from the canonical URL; a 404, a 500, a refused address and an
 unknown host, each failing after one attempt; a network error's text carrying its code, never
@@ -1652,8 +1686,8 @@ message, and a fallback worker MUST still post `ready`.
 ## 11. Normative references {#normative-references}
 
 - [WHATWG URL] URL Living Standard: URL parsing, serialisation and the host parser.
-- [RFC 9110] HTTP Semantics: Sections 10.2.3 (`Retry-After`), 13.1.1 (`If-None-Match`) and 13.1.3
-  (`If-Modified-Since`), 15.4 (redirect status codes).
+- [RFC 9110] HTTP Semantics: Sections 5.6.7 (IMF-fixdate), 10.2.3 (`Retry-After`), 13.1.1
+  (`If-None-Match`) and 13.1.3 (`If-Modified-Since`), 15.4 (redirect status codes).
 - [RFC 6890] Special-Purpose IP Address Registries: the ranges of [address guard](#address-guard).
 - [Unicode] The Unicode Standard: general categories Cc and Cf, and the White_Space property.
 - [ISO 32000-2] PDF Reference, ISO 32000-2: the text rendering modes (9.3.1), the text matrices
@@ -1732,10 +1766,10 @@ message, and a fallback worker MUST still post `ready`.
   other's entry, and a stale copy can hold the representation of another value.
 - The default `Accept` names no JSON or XML type; a server that negotiates strictly can answer a
   feed URL with 406 unless the call passes `accept`.
-- A body that stalls after its first byte, a resolution that passes its bound and a 500 are not
-  retried.
-- The raw file of an HTML or Markdown body holds the text the sanitizer removes; the tool
-  relies on the `Raw:` line's label and on the model to keep it out of the context.
+- The raw file of an HTML or Markdown body holds the text the sanitizer removes; a model that
+  reads it from the cache directory sees that text.
+- An entry this version writes for a text kind has `fileName` set; an older version sharing the
+  cache directory reads it as a stored file, and shows its `File:` lines and `details.file`.
 - The refusal of [location](#cache-location) compares resolved paths as text: a symbolic link to cwd, the home
   folder or the root, or a path differing only in letter case on a case-insensitive file system, is
   not refused.
