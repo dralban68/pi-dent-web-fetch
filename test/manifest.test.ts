@@ -187,6 +187,39 @@ test("5.9 the PDF worker entry starts and extracts a PDF when installed under no
   assert.deepEqual(await read(), { type: "done", total: 1 });
 });
 
+// specs/web-fetch.md#package, specs/web-fetch.md#reformat-task: the job module loads through jiti with
+// no alias, beside the packages of `dependencies` only, and runs on its input and controller alone.
+test("2.2 the job module loads in a worker through jiti with no alias when installed under node_modules", async (t) => {
+  const installed = installedCopy(t);
+  const entry = join(installed, "..", "..", "gone");
+  const { read } = startEntry(t, join(root, "test", "helpers", "job-entry.mjs"), {
+    workerData: {
+      module: join(installed, "lib", "reformat-job.ts"),
+      input: {
+        jobId: "job-1",
+        entry,
+        canonicalUrl: "https://example.test/",
+        model: "stub/fast",
+        provider: "stub",
+        id: "fast",
+        maxTokens: 40,
+        reasoning: null,
+        budget: 60_000,
+        sourceSha256: "0".repeat(64),
+        pid: 4242,
+        limits: { chunk: 1000, heartbeat: 30_000, stop: 700, lockRefresh: 1000, lockLease: 10_000 },
+      },
+    },
+  });
+  assert.deepEqual(await read(), {
+    run: "function",
+    outcome: {
+      status: "cancelled",
+      result: "Reformat of https://example.test/ stopped: the entry was replaced by a newer fetch.",
+    },
+  });
+});
+
 /** Replaces the package `name` of an installed copy's `node_modules` by one that throws when loaded. */
 function breakPackage(installed: string, name: string): void {
   const target = join(installed, "..", name);
