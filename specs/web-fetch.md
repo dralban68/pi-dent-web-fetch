@@ -103,14 +103,19 @@ The library MUST provide a factory that builds the tool from these options:
 | `stall`            | a stage name of [deadline, cancellation and size cap](#timeout-and-cap) | none                                           |
 | `events`           | an event bus: an object with `emit(channel, data)`                      | none: every reformat task runs standalone      |
 | `workers`          | an object of optional `extract` and `pdf`, each a file URL or a path    | each key the entry of [package](#package)      |
+| `identity`         | `{ pid, thread }`, two integers                                         | `process.pid` and the thread's `threadId`      |
 
 A key of `limits` replaces the duration this spec names with that key in code font: `deadline`,
 the default of the `timeout` parameter, `idle` and `reserve` (which then applies as given, without
 the tenth of the timeout)
 ([deadline, cancellation and size cap](#timeout-and-cap)), `chunk`
-([completion](#completion)), `heartbeat` and `budget` ([task](#reformat-task)) and `orphan`
-([reuse and resume](#reuse)); `chunk`, `heartbeat` and `budget` reach a task through its job
-input ([task](#reformat-task)). With `stall`, the work of the named stage never ends and ignores its
+([completion](#completion)), `heartbeat`, `budget` and `stop` ([task](#reformat-task)), `orphan`
+([reuse and resume](#reuse)), and `lockRefresh` and `lockLease` ([entry lock](#entry-lock));
+`chunk`, `heartbeat`, `budget`, `stop`, `lockRefresh` and `lockLease` reach a task through its
+job input ([task](#reformat-task)). `identity`, `{ pid, thread }`, replaces the process id
+(`process.pid`) and thread id (`threadId` of `node:worker_threads`) of the holder records of
+[entry lock](#entry-lock), and the process id of `reformat.pid`
+([entry layout](#entry-layout)); its `pid` reaches a task through its job input. With `stall`, the work of the named stage never ends and ignores its
 signal; for `extract`, that work is the extraction in its worker, not the fallback
 ([extraction worker](#extraction-worker)), and an extraction in the thread of `execute` does
 not stall. A key of `workers` replaces the entry the tool starts the worker of that kind from:
@@ -220,7 +225,7 @@ does not need does not run:
 | `body`     | Reading the body of the last hop                                                                                           | `idle` after the last byte received from the network, or after the headers before the first |
 | `extract`  | [Content](#content), from character decoding to the extraction                                                             | the deadline; `reserve` before it for the worker ([extraction worker](#extraction-worker))  |
 | `write`    | Writing the entry ([writing](#writing))                                                                                    | the deadline                                                                                |
-| `reformat` | Starting the reformat ([request and model](#reformat-model)), from the model's resolution to the `register` request        | the deadline                                                                                |
+| `reformat` | Starting the reformat, from the model's resolution to the task's start ([request and model](#reformat-model))              | the deadline                                                                                |
 
 The deadline is the call's timeout after `execute` was called. For `action` `fetch` the timeout is
 the `timeout` parameter in seconds, 300 s (`deadline`) when it is absent, and no other limit caps
@@ -397,7 +402,7 @@ The entry holds these files, the first three in UTF-8:
 | `model`          | string         | The reformat model string ([request and model](#reformat-model))                                                                                                                                                                                                                                      |
 | `sourceSha256`   | string         | `extractedSha256` of the extraction the task reformats                                                                                                                                                                                                                                                |
 | `state`          | string         | `running`, `done` or `interrupted` ([task](#reformat-task))                                                                                                                                                                                                                                           |
-| `pid`            | number or null | The id of the process the task runs in ([task](#reformat-task)); null when an older version wrote the object                                                                                                                                                                                          |
+| `pid`            | number or null | The job input's `pid`, the id of the process the task runs in ([task](#reformat-task)), read by the orphan rule of [reuse and resume](#reuse) and the start check of [task](#reformat-task); null when an older version wrote the object                                                              |
 | `startedAt`      | string or null | Time the task started, in the format of `fetchedAt`                                                                                                                                                                                                                                                   |
 | `progressAt`     | string or null | Time the task's last chunk settled; `startedAt` before the first                                                                                                                                                                                                                                      |
 | `updatedAt`      | string or null | Time the task last wrote `meta.json`                                                                                                                                                                                                                                                                  |
@@ -444,7 +449,9 @@ Every read and write of an entry holds its lock ([entry lock](#entry-lock)). Eac
 write starts from the latest one, so a revalidation and a task lose none of each other's fields.
 After it takes the lock and before its first temporary file, a call's write removes every file of
 the entry directory and of its `reformat` directory whose name starts with `.` and ends in `.tmp`,
-which a writer ended mid-write left behind; a removal that fails adds the notice
+which a writer ended mid-write left behind, and every `.lock-<token>` file of the entry directory
+whose modification time is more than `lockLease` before now ([entry lock](#entry-lock)), which a
+taker ended mid-take left behind; a removal that fails adds the notice
 `Cannot remove <absolute path of the file>: <reason>.`
 
 After its `meta.json` is renamed, a write removes every file of the entry directory named `file.`
@@ -493,43 +500,78 @@ never replaces an entry ([extraction worker](#extraction-worker)). With no entry
 ### 4.6 Entry lock {#entry-lock}
 
 The lock of an entry is the file `.lock` in its entry directory, shared by every thread and
-process that uses the cache directory. One hold of it covers one read of the entry; one write,
-from its first temporary file to its last removal; for [reuse and resume](#reuse), the read of
-`reformat` through the `cancel` and `register` requests or the standalone start; or one read or
-write of a task, or its `onEnd` write ([task](#reformat-task)). A read that finds no entry
-directory takes no lock; a write creates the entry directory before it takes the lock. Within one
-thread, holds of one entry come one after another in the order they were asked for, and a hold
-asked for within work that holds the lock is part of that hold.
+process that uses the cache directory. It is a lease: whether its holder is alive is judged from
+the file alone.
 
-To take the lock, the taker creates `.lock`, only when it does not exist, holding the holder
-record, a JSON object: `pid`, the process id; `thread`, the Node `threadId` of the taker's thread;
-`job`, `true` in a job worker, else `false`; and `takenAt`, in the format of `fetchedAt`. While
-`.lock` exists and its holder is alive, the taker checks again at intervals of at most 50 ms. A
-call waits within its stage ([deadline, cancellation and size cap](#timeout-and-cap)). A task
-waits at most 1000 ms for the lock of its last write, which then fails; for any other read or
-write it waits until its signal aborts or its budget is reached, and then ends by that case of
-[task](#reformat-task). The `onEnd` handler waits at most 1000 ms, and its write then fails. The
-holder is dead, and the taker removes `.lock` and tries again, when:
+A hold of the lock covers one of:
 
-- its `pid` is not this process's, and no process with that `pid` exists;
-- `job` is `true`, its `pid` is this process's and its `thread` is not the taker's: from a job
-  worker, always, since pi-dent starts the worker of a job only after the worker of the job
-  before it with that key has exited; from the main thread, when pi-dent does not answer or
-  `find` reports `live` `false` for the entry key ([reuse and resume](#reuse));
-- its `pid` and `thread` are the taker's and the taker's thread does not hold the lock: a removal
-  that failed;
-- `.lock` does not parse as a holder record and was last modified more than 1000 ms ago: a holder
-  ended while it created the file.
+- one read of the entry by a call;
+- one write by a call, from its first temporary file to its last removal;
+- the decision of [reuse and resume](#reuse), from its read of `reformat` until `register` has
+  returned or the call to a standalone task's `run` has returned;
+- one read or write of a task, its start check and first write being one hold
+  ([task](#reformat-task));
+- the write of the `onEnd` handler ([task](#reformat-task)).
 
-The holder removes `.lock` when its work ends; a call's holds end at the latest when the call
-settles, whatever its work does then. A removal that fails adds, for a call, the notice
-`Cannot remove the lock <absolute path of the lock file>: <reason>.`; for a task, the line of
+A read that finds no entry directory takes no lock; a write creates the entry directory before it
+takes the lock. Within one thread, holds of one entry are granted one at a time, in the order they
+were asked for, whichever extension instance asks: the record of a thread's holds is shared by
+every extension instance loaded in it. A hold that the call or task holding an entry's lock asks
+for while it holds it is part of that hold. Any other waits, a task's included: a task's holds
+are never part of the hold of the call that started it.
+
+The holder record is a JSON object: `pid` and `thread`, the taker's identity (`identity` of
+[test seam](#test-seam); in a job worker, the job input's `pid` and the worker's `threadId`);
+`job`, the job input's `jobId` for a hold of a job, else null; `token`, a random UUID new for each
+hold; and `takenAt`, in the format of `fetchedAt`. To take the lock, the taker writes its record
+to the file `.lock-<token>` in the entry directory, creates `.lock` as a hard link to it, and then
+removes `.lock-<token>`, whether the link was created or not. A link created means the lock is
+taken; a link refused because `.lock` exists means it is held.
+
+While it holds the lock, the holder renews it at least every 1000 ms (`lockRefresh`): it reads
+`.lock` and, when `.lock` holds its record byte for byte, sets its modification time to now.
+When `.lock` is absent or holds another record, or the renewal fails, the hold is lost. A `.lock`
+whose modification time is more than 10000 ms (`lockLease`) before now, by the taker's clock, is
+dead, whatever it holds, a text that does not parse as a holder record included; any other is
+alive. For the `onEnd` handler of a job, a `.lock` whose record has that job's `jobId` as `job`
+is also dead: the job's worker has exited.
+
+While `.lock` is alive, the taker checks it again at intervals of at most 50 ms, until it takes
+the lock or its wait ends:
+
+| Taker                                     | Wait ends                                                                                             |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| A call                                    | At its stage's bound ([deadline, cancellation and size cap](#timeout-and-cap))                        |
+| A task, for its last write after an abort | At its `stop` bound ([task](#reformat-task))                                                          |
+| A task, for any other read or write       | When its signal aborts or its budget is reached, which ends it by that case of [task](#reformat-task) |
+| The `onEnd` handler                       | Twice `lockLease` after it began to wait                                                              |
+
+A call whose wait ends fails as its stage does. A task's last write and the `onEnd` write whose
+wait ends fail, with the reason
+`the lock <absolute path of .lock> is held by process <pid>, thread <thread>, since <takenAt>`,
+or `the lock <absolute path of .lock> is held` when `.lock` does not hold a holder record.
+
+A taker that finds `.lock` dead breaks it. It takes `.lock.break` as it takes `.lock`, with a
+record of its own, and renews it as a lease while it holds it; while `.lock.break` is alive it
+waits as for `.lock`, and a dead `.lock.break` it removes when it still holds the content it was
+judged dead with, byte for byte, and then tries again. Holding `.lock.break`, it reads `.lock`
+again and removes it only when it still holds, byte for byte, the content it was judged dead with
+and is still dead; it then removes `.lock.break` and tries again to take `.lock`.
+
+The holder removes `.lock` when its work ends, after checking that `.lock` still holds its
+record; a call's holds end at the latest when the call settles, whatever its work does then. A
+removal that fails adds, for a call, the notice
+`Cannot remove the lock <absolute path of .lock>: <reason>.`; for a task, the line of
 [progress and settlement](#reformat-progress); for the `onEnd` handler, the same text through
-`notify`, as its write failure is reported ([task](#reformat-task)).
+`notify`, as its write failure is reported ([task](#reformat-task)). The lock it left dies by
+the lease.
 
-A `.lock` that cannot be created for any reason other than its existence fails a call with the
-tool error `WebFetch: cannot lock the cache entry <absolute entry path>: <reason>`, and a task
-as a failed write.
+A hold fails when its record cannot be written, when its link fails for a reason other than an
+existing `.lock`, and when a dead `.lock` or `.lock.break` cannot be removed; it is lost as
+stated above. A failed or lost hold fails a call with the tool error
+`WebFetch: cannot lock the cache entry <absolute entry path>: <reason>`, `<reason>` being the
+error's message, or `the lock was lost`, and a task's read or write as a failed write with that
+reason ([task](#reformat-task)). Work whose hold is lost starts no further rename.
 
 ## 5. Content {#content}
 
@@ -961,7 +1003,9 @@ Its reasoning level is the resolved thinking level. Each call resolves it anew, 
 resolved model only its `provider`, `id` and `maxTokens`: a task holds no model object.
 `modelClasses` diagnostics are pi-dent's; this extension reports none.
 
-The stage runs the checks of the table below, then [reuse and resume](#reuse). When a check
+The stage runs the checks of the table below, then [reuse and resume](#reuse): the `probe`, the
+wait for `ready`, the decision under the entry's lock with its `find`, `cancel` and `register`
+requests, and the start of a standalone task. When a check
 fails, the tool MUST serve the entry as [cache](#cache) left it, start no task, and add the notice
 `Reformat skipped: <reason>.`, with the first reason that applies, in this order:
 
@@ -978,15 +1022,14 @@ In the first case the stage does not run.
 
 ### 7.2 Reuse and resume {#reuse}
 
-A reformat task is a job of pi-dent's extension task API (pi-dent-agent
-`specs/extension-task-api.md`), run in a worker thread that pi-dent owns, when pi-dent answers on
-the event bus and its job workers are available; otherwise it is standalone: it runs in this
-process, with no task row. Either way it is one call of the job module's `run`
-([task](#reformat-task)).
+A reformat task is a job of [pi-dent extension task API], run in a worker thread that pi-dent
+owns, when pi-dent answers on the event bus and its job workers are available; otherwise it is
+standalone: it runs in this process, with no task row. Either way it is one call of the job
+module's `run` ([task](#reformat-task)).
 
-The subset of that API this spec relies on, from its sections Channel to `cancel`: a request is an
-object emitted on the channel `pi-dent:extension-task:v2`, and pi-dent sets its `result` field
-before `emit` returns.
+The subset of [pi-dent extension task API] this spec relies on: a request is an object emitted on
+the channel `pi-dent:extension-task:v2`, and pi-dent sets its `result` field before `emit`
+returns.
 
 | Request `action` | Other fields                                                                    | `result`                                                           |
 | ---------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -1006,7 +1049,8 @@ before `emit` returns.
 - `find` tells whether a live job has the key (`live`) and whether every such job is stopping
   (`stopping`), and gives `input`, a copy of the input of the job a `register` would join, else of
   the stopping job.
-- `cancel` cancels every live job of the key, with `reason` as the cause text.
+- `cancel` cancels every live job of the key, with `reason` as the cause text; `cancelled` tells
+  whether it named a live job.
 - A job's worker loads `module`, a `file:` URL, through jiti with none of the host's aliases, and
   calls its `run` once with a copy of `input` and a controller with exactly these fields:
   `signal`, aborted at a cancel (a `Task` kill, the end of the session, a `cancel`) with an error
@@ -1016,7 +1060,7 @@ before `emit` returns.
   settles the job's rows; `Task` `read` and `wait` return that text. With `output` `"progress"`,
   each line the worker writes to its standard output or standard error is added to the rows as a
   progress line.
-- A job with no outcome 1000 ms (the stop grace) after its first cancel is settled `cancelled` by
+- A job with no outcome one stop grace (1000 ms) after its first cancel is settled `cancelled` by
   pi-dent with pi-dent's text, and its worker is terminated, running none of its code after that.
 - When a job has left the job table, and before a job queued behind it starts, pi-dent calls the
   `onEnd` of its creating request on the main thread with `{ status, result, started, terminated }`:
@@ -1027,30 +1071,39 @@ The tool MUST use `extension` `pi-dent-web-fetch`; as `key` the entry key, the a
 the entry directory; as `label` `Reformat <canonical URL> (<model>)`; as `toolCallId` the call's;
 as `module` the `file:` URL of the job module; as `input` the job input; `output` `"progress"`; and
 as `onEnd` the handler of [task](#reformat-task). `<model>` is the reformat model string of the
-job input of the task the call joins (below), else the call's.
+job input of the running task when the call joins it (below), else the call's.
 
 A call that passed the checks of [request and model](#reformat-model) emits a `probe`, at each
 call. No `result` means standalone. A `result` other than `{ ok: true, api: 2, workers, ready }`,
 `workers` being one of its three values and `ready` a promise, is the tool error
 `WebFetch: cannot register the reformat task: unexpected probe answer`. With `workers`
-`"pending"`, the call awaits `ready` within the `reformat` stage
-([deadline, cancellation and size cap](#timeout-and-cap)) and goes on as if `workers` were the
-value it fulfils with. With `workers` `false`, tasks are standalone, and a call that starts or
-joins a standalone task adds the notice
+`"pending"`, the call awaits `ready` within the `reformat` stage, before it takes the entry's
+lock, and goes on as if `workers` were the value `ready` fulfils with. With `workers` `false`,
+tasks are standalone, and a call that starts or joins a standalone task adds the notice
 `Reformat runs in this process: pi-dent job workers are not available.`
 
 The process keeps, for each entry a standalone task of any of its extension instances runs for,
 that task's job input, from its start until it ends or is stopped (case 3). A task runs for the
-entry when such a task does, or when pi-dent answers and `find` reports `live`. The task a call
-joins is that standalone task, else the job a `register` would join; its job input is the
-process's record, else `find`'s `input`.
+entry when such a task does, or when a `find` for the entry key reports `live`; a `find` that gets
+no `result` reports no job. The running task's job input is the process's record for a standalone
+task, else `find`'s `input` when `stopping` is `false`; a job that is stopping has none here, and
+no call joins it.
+
+A `find` or `cancel` answered `{ ok: false, error }`, or with a `result` not of the shape of the
+table, or a `cancel` answered `cancelled` `false`, is, in a call with `action` `reformat`, the
+tool error `WebFetch: cannot register the reformat task: <error>`, `<error>` being
+`unexpected <action> answer` for the others; nothing is requested after it. In a call with
+`action` `fetch`, such a `find` adds the notice
+`Cannot ask pi-dent for the reformat task: <error>.` and reports no job.
 
 A `reformat` whose `state` is `running` is orphaned when no task runs for the entry and either its
 `pid` is this process's or its `updatedAt` is more than 90 s (`orphan`) old; wherever this spec
 reads a state, an orphaned one counts as `interrupted`.
 
-The call then reads the entry's `reformat` and acts in one hold of the entry's lock
-([entry lock](#entry-lock)), by the first case that holds:
+The call then takes the entry's lock for its decision ([entry lock](#entry-lock)) and reads the
+entry's `reformat`. When pi-dent answers with `workers` `true`, it then emits `find` and any
+`cancel` and `register`, in one synchronous run after that read. It acts by the first case that
+holds:
 
 1. Same `model` as the reformat model string, `sourceSha256` equal to `extractedSha256`, `state`
    `done`, and no part with result `model error` or `timed out`: the entry is reused, with no
@@ -1058,17 +1111,17 @@ The call then reads the entry's `reformat` and acts in one hold of the entry's l
 2. `state` is `running`, not orphaned, and no task runs for the entry: another process
    reformats the entry. No task starts, and the call adds the notice
    `Reformat by <the entry's reformat.model> is running in another process; not started.`
-3. A task runs for the entry whose job input's `sourceSha256` is not the entry's
-   `extractedSha256` (a refetch replaced the extraction): the call stops it, with the cause text
+3. The running task has a job input whose `sourceSha256` is not the entry's `extractedSha256` (a
+   refetch replaced the extraction): the call stops it, with the cause text
    `the extraction was replaced by a newer fetch`, and goes on with case 4. A job is stopped by a
-   `cancel` with the entry key, in the same synchronous run as the `register` of case 4, which
-   pi-dent then queues until the stopped job has left its job table; a standalone task by aborting
-   its signal with an error of that message, after which it no longer runs for the entry. The
-   call adds the notice
-   `Reformat task for the previous extraction stopped; a new task started.`
+   `cancel` with the entry key, after which the `register` of case 4 creates a job that pi-dent
+   queues until the stopped job has left its job table; a standalone task by aborting its signal
+   with an error of that message, after which it no longer runs for the entry. The call adds the
+   notice `Reformat task for the previous extraction stopped; a new task started.`
 4. Otherwise a standalone task of this process that runs for the entry is joined, even when
    `workers` is `true`. With none, the call emits `register` when pi-dent answers with `workers`
-   `true`, else starts a standalone task. `{ ok: false, error }` is the tool error
+   `true`, which joins a job that is not stopping, else creates one; with `workers` `false` or no
+   pi-dent, it starts a standalone task. `{ ok: false, error }` is the tool error
    `WebFetch: cannot register the reformat task: <error>`; no task runs in this process instead.
    A `register` result carrying a `warning` adds the notice
    `Reformat task registered with a warning: <warning>`. A call that joined a task whose model
@@ -1110,12 +1163,20 @@ reformatted or kept, in order, joined by an empty line, with one line feed at th
 
 ### 7.4 Completion {#completion}
 
-For each chunk the task runs one tool-free completion through its controller's `complete`, with the
-job input's `provider` and `id`, a context of the system prompt below and one user message holding
-the chunk, and the options `maxTokens` and, when not null, `reasoning`, both of the job input; and
-with a `signal` that fires when the task ends ([task](#reformat-task)) and a `timeout` of 60 s
-(`chunk`). `complete` resolves with the final message's `stopReason` and `text`, its text parts
-joined in order, which is the output.
+For each chunk the task runs one tool-free completion through its controller, as
+
+```text
+complete({ provider, id, context: { systemPrompt, messages: [{ role: "user", content, timestamp }] },
+           options: { maxTokens, reasoning } },
+         { signal, timeout })
+```
+
+`provider`, `id` and `maxTokens` being the job input's, `reasoning` the job input's and absent
+when it is null, `systemPrompt` the system prompt below, `content` the chunk's text, `timestamp`
+the time of the call in milliseconds since the epoch, `signal` a signal that fires when the task
+ends ([task](#reformat-task)), and `timeout` 60 s (`chunk`), in whole milliseconds as the job
+input gives it. `complete` resolves with the final message's `stopReason` and `text`, its text
+parts joined in order, which is the output.
 
 `complete`, of pi-dent's controller or the standalone one, looks the model up by provider and id
 anew for each completion, once the completion has a place ([chunks](#chunks)), and counts the
@@ -1224,18 +1285,20 @@ that does nothing, and the `complete` of [completion](#completion).
 
 The job input is a JSON object:
 
-| Field          | Type           | Value                                                                                                  |
-| -------------- | -------------- | ------------------------------------------------------------------------------------------------------ |
-| `entry`        | string         | The entry key                                                                                          |
-| `canonicalUrl` | string         | [canonical URL](#canonical-url)                                                                        |
-| `model`        | string         | The reformat model string                                                                              |
-| `provider`     | string         | The resolved model's `provider`                                                                        |
-| `id`           | string         | The resolved model's `id`                                                                              |
-| `maxTokens`    | number         | The resolved model's `maxTokens`                                                                       |
-| `reasoning`    | string or null | The reasoning level when it is set and not `off`, else null                                            |
-| `budget`       | number         | The task's budget in ms                                                                                |
-| `sourceSha256` | string         | `extractedSha256` of the entry the call read                                                           |
-| `limits`       | object         | `chunk` and `heartbeat` in ms: the call's `limits` ([test seam](#test-seam)), else their stated values |
+| Field          | Type           | Value                                                                                                                                                                                                             |
+| -------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `jobId`        | string         | A random UUID, new for each task                                                                                                                                                                                  |
+| `entry`        | string         | The entry key                                                                                                                                                                                                     |
+| `canonicalUrl` | string         | [canonical URL](#canonical-url)                                                                                                                                                                                   |
+| `model`        | string         | The reformat model string                                                                                                                                                                                         |
+| `provider`     | string         | The resolved model's `provider`                                                                                                                                                                                   |
+| `id`           | string         | The resolved model's `id`                                                                                                                                                                                         |
+| `maxTokens`    | number         | The resolved model's `maxTokens`                                                                                                                                                                                  |
+| `reasoning`    | string or null | The reasoning level when it is set and not `off`, else null                                                                                                                                                       |
+| `budget`       | number         | The task's budget in ms                                                                                                                                                                                           |
+| `sourceSha256` | string         | `extractedSha256` of the entry the call read                                                                                                                                                                      |
+| `pid`          | integer        | This process's id (`identity` of [test seam](#test-seam))                                                                                                                                                         |
+| `limits`       | object         | `chunk`, `heartbeat`, `stop`, `lockRefresh` and `lockLease`, each an integer of ms, at least 1: the call's `limits` ([test seam](#test-seam)) rounded up to a whole millisecond, else the duration's stated value |
 
 `run` MUST use nothing of the extension's main thread but its input and its controller; what the
 job module imports is [package](#package)'s.
@@ -1243,14 +1306,20 @@ job module imports is [package](#package)'s.
 The task's budget is the `timeout` of the call that created it, in seconds, 900 s (`budget`) when
 absent, counted from its start. A call that joins a task does not change its budget.
 
-At its start the task reads the entry. When the entry does not exist or its `extractedSha256` is
-not the input's `sourceSha256`, the entry was replaced; when case 1 of
-[reuse and resume](#reuse) holds for the input's `model`, the task has nothing to do: in both it
-writes nothing and settles at once. Otherwise it splits the extraction ([chunks](#chunks)) and
-makes its first write, `meta.json` with `reformat` in `state` `running`, `report` null and `pid`
-the id of its process. In that write a chunk kept as `too long` has that result, a chunk with a
-valid chunk file has the file's result, and every other chunk is `pending`. It then requests its
-completions ([completion](#completion)).
+At its start, in one hold of the entry's lock ([entry lock](#entry-lock)), the task reads the
+entry and, by the first of these that applies, writes nothing and settles at once:
+
+- the entry does not exist, or its `extractedSha256` is not the input's `sourceSha256`: the entry
+  was replaced;
+- case 1 of [reuse and resume](#reuse) holds for the input's `model`: it has nothing to do;
+- `reformat` is `running`, its `pid` is not the input's `pid`, and its `updatedAt` is at most
+  `orphan` old: another process runs a task for the entry.
+
+Otherwise, in the same hold, it splits the extraction ([chunks](#chunks)) and makes its first
+write, `meta.json` with `reformat` in `state` `running`, `report` null and `pid` the input's
+`pid`. In that write a chunk kept as `too long` has that result, a chunk with a valid chunk file
+has the file's result, and every other chunk is `pending`. It then requests its completions
+([completion](#completion)).
 
 A chunk settles when it is reformatted or kept ([kept chunks](#kept-chunks)). The chunk file
 `reformat/<n>.json`, `<n>` being the chunk's 0-based index in decimal, is a JSON object:
@@ -1290,30 +1359,38 @@ Each `meta.json` write of a task first reads the entry's `reformat`. When it is 
 nothing more. A signal aborted with the cause text `the extraction was replaced by a newer fetch`
 also means the entry was replaced.
 
+The stop bound of a task is 700 ms (`stop`) after its signal aborted, below pi-dent's stop grace.
+The task's last write after an abort, its waits for its thread's turn and for the lock included
+([entry lock](#entry-lock)), MUST have ended by then; a write not done by then fails, and `run`
+returns.
+
 The task ends in the first of these ways that applies ([progress and settlement](#reformat-progress)).
-In all but the first two it aborts its completions, whose chunks stay `pending`, and the chunk
+In all but the first three it aborts its completions, whose chunks stay `pending`, and the chunk
 files written stay, so a later call with `action` `reformat` resumes from them:
 
-| Case                                                                                   | Last write                                                                 | Settled as  |
-| -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ----------- |
-| No chunk is `pending`                                                                  | Step 3                                                                     | `completed` |
-| At its start, it has nothing to do                                                     | None                                                                       | `completed` |
-| The entry was replaced                                                                 | None                                                                       | `cancelled` |
-| The budget is reached                                                                  | `meta.json` with `interrupted`, `finishedAt` and `report`                  | `completed` |
-| The signal aborts                                                                      | The same, done within 1000 ms of the abort, the wait for the lock included | `cancelled` |
-| A write fails, or anything else throws                                                 | The same as for the budget; when it fails too, `running` until orphaned    | `failed`    |
-| pi-dent terminates the job's worker, or the worker fails or exits before `run` returns | The `onEnd` write (below)                                                  | by pi-dent  |
-| The process dies                                                                       | None: `running` until orphaned ([reuse and resume](#reuse))                | not settled |
+| Case                                                                                   | Last write                                                                                                      | Settled as  |
+| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ----------- |
+| No chunk is `pending`                                                                  | Step 3                                                                                                          | `completed` |
+| At its start, it has nothing to do                                                     | None                                                                                                            | `completed` |
+| At its start, another process runs a task for the entry                                | None                                                                                                            | `cancelled` |
+| The entry was replaced                                                                 | None                                                                                                            | `cancelled` |
+| The budget is reached                                                                  | `meta.json` with `interrupted`, `finishedAt` and `report`                                                       | `completed` |
+| The signal aborts                                                                      | The same, by the stop bound                                                                                     | `cancelled` |
+| A write fails, or anything else throws                                                 | The same as for the budget; when it fails too, standalone `running` until orphaned, for a job the `onEnd` write | `failed`    |
+| pi-dent terminates the job's worker, or the worker fails or exits before `run` returns | The `onEnd` write (below)                                                                                       | by pi-dent  |
+| The process dies                                                                       | None: `running` until orphaned ([reuse and resume](#reuse))                                                     | not settled |
 
-The `onEnd` handler of a job, on the main thread: when `started` is `true`, it takes the entry's
-lock and, when no task runs for the entry ([reuse and resume](#reuse)) and `reformat` is
-`running` with the job input's `model` and `sourceSha256` and this process's `pid`, writes
-`meta.json` with `state` `interrupted`, `finishedAt`, and as `report` the `result` it was given.
-When `started` is `false` and `status` is `failed`, the job could not start, and the entry is
-unchanged. In both, when the call that registered the job had a UI, the extension MUST send
-through `notify` at level `warning` `pi-dent-web-fetch: <result>` for a job that could not start,
-and `pi-dent-web-fetch: Cannot record the interrupted state in <absolute path of meta.json>: <reason>.`
-when that write fails.
+The `onEnd` handler of a job runs on the main thread. First, when `.lock` holds a record whose
+`job` is the job input's `jobId`, it breaks that lock at once ([entry lock](#entry-lock)). Then,
+when `started` is `true` and no task runs for the entry ([reuse and resume](#reuse)), it takes
+the entry's lock, checks again that no task runs for the entry, and, when `reformat` is `running`
+with the job input's `model`, `sourceSha256` and `pid`, writes `meta.json` with `state`
+`interrupted`, `finishedAt`, and as `report` the `result` it was given. When `started` is `false`
+and `status` is `failed`, the job could not start, and the entry is unchanged. When the call that
+registered the job had a UI, the extension MUST send through `notify` at level `warning`
+`pi-dent-web-fetch: <result>` for a job that could not start, and
+`pi-dent-web-fetch: Cannot record the interrupted state in <absolute path of meta.json>: <reason>.`
+when the handler's write fails.
 
 ### 7.8 Progress and settlement {#reformat-progress}
 
@@ -1330,6 +1407,7 @@ The task settles with a `result` text whose first line is, by the case of [task]
 | No chunk is `pending`, or the task has nothing to do | `Reformat of <canonical URL> finished: <reformat state>. Read <absolute path of content.md>.`                                             |
 | The budget is reached                                | `Reformat of <canonical URL> stopped at its time limit of <seconds> s: <stand>. Call WebFetch with action "reformat" again to continue.`  |
 | The signal aborts                                    | `Reformat of <canonical URL> cancelled (<message of the abort reason>): <stand>. Call WebFetch with action "reformat" again to continue.` |
+| Another process runs a task for the entry            | `Reformat of <canonical URL> not started: a task of <the entry's reformat.model> is running in another process.`                          |
 | The entry was replaced                               | `Reformat of <canonical URL> stopped: the entry was replaced by a newer fetch.`                                                           |
 | A failure                                            | `Reformat of <canonical URL> failed: <reason>. <stand>.`                                                                                  |
 
@@ -1343,8 +1421,8 @@ applies:
   types of [task](#reformat-task) at the task's start;
 - `Cannot record the interrupted state in <absolute path of meta.json>: <reason>.`, when the
   last write failed;
-- `Cannot remove the lock <absolute path of the lock file>: <reason>.`, once per lock file whose
-  removal failed ([entry lock](#entry-lock)).
+- `Cannot remove the lock <absolute path of .lock>: <reason>.`, once per removal of the entry's
+  `.lock` that failed ([entry lock](#entry-lock)).
 
 `report` in `meta.json` ([entry layout](#entry-layout)) is this text, written by the task's last
 write; standalone it is the only place the text goes. When a standalone task's last write fails
@@ -1584,7 +1662,9 @@ within 1000 ms of the abort signal.
 Reformat task tests MUST pass a fake event bus as `events` that answers `probe`, `find`,
 `register` and `cancel` as [reuse and resume](#reuse) describes, calls the job module's `run` in
 the test's thread with the job input and a fake controller, records progress and the settled
-value, and calls `onEnd`; they set `limits` so that each runs in under 5 s. They MUST cover:
+value, and calls `onEnd`; they set `limits` so that each runs in under 5 s. The fake bus models
+stopping and queued jobs and calls `onEnd` before a queued job's `run`, and has tests of its own
+for that. They MUST cover:
 
 - start: a call with `action` `reformat` returns the entry with `task <taskId> started` and
   `details.task` before any chunk settles; the `register` request's `extension`, `label`, `key`,
@@ -1595,15 +1675,19 @@ value, and calls `onEnd`; they set `limits` so that each runs in under 5 s. They
   `workers` `false`, the task runs standalone with that notice; a standalone task of the process
   joined, with no `register`, while `workers` is `true`;
 - start re-check: a job whose entry's extraction changed before its start settles `cancelled`
-  with the replaced line, and one whose entry became reusable settles `completed`, each writing
-  nothing;
-- termination: an `onEnd` with `terminated` `true` leaves `interrupted` with its `result` as
-  `report`, and writes nothing while a job of the key is live; an `onEnd` with `started` `false`
-  and `failed` sends its `notify` warning; a `running` entry of this process's `pid` with no task
-  running for it is resumed at once;
-- lock: a read waiting for a held lock; a lock of a process that no longer exists, of a job
-  worker of this process when `find` reports no live job, and an unparsable one older than
-  1000 ms, each taken over; leftover `.tmp` files removed by the next write;
+  with the replaced line, one whose entry became reusable settles `completed`, and one whose
+  entry is `running` with another `pid` and a recent `updatedAt` settles `cancelled` with its
+  line, each writing nothing;
+- termination: an `onEnd` with `terminated` `true` breaks a `.lock` of its `jobId` at once and
+  leaves `interrupted` with its `result` as `report`, and writes nothing while a job of the key
+  is live; an `onEnd` with `started` `false` and `failed` sends its `notify` warning; a
+  `running` entry of this process's `pid` with no task running for it is resumed at once;
+- unexpected answers: a `find` and a `cancel` answered `{ ok: false, error }`, with a wrong
+  shape, and a `cancel` answered `cancelled` `false`, each the tool error, with no `register`;
+- stop bound: a last write whose lock is held past `stop` fails with the held-lock reason, and
+  the task returns by `stop`;
+- standalone, at most 4 completions running at once, over 9 chunks of one task and over two
+  tasks, the `chunk` limit counted from each completion's place; more than 32 chunks all sent;
 - progress: after each settled chunk, its chunk file exists, `meta.json` shows the new counts and
   `progressAt`, a `timed out` chunk included, `content.md` is still the extraction, and
   `progress` got the counts and the line;
@@ -1618,7 +1702,7 @@ value, and calls `onEnd`; they set `limits` so that each runs in under 5 s. They
   `state` `interrupted` and the settled chunk files; a second call then sends only the chunks
   without a file and ends `done`;
 - kill: an aborted signal with chunks in flight stops the completions, leaves `interrupted`
-  within 1000 ms and settles `cancelled` with the abort reason; a second call resumes;
+  within `stop` and settles `cancelled` with the abort reason; a second call resumes;
 - standalone: with no `events`, and with a bus that leaves `probe` unanswered, the task runs
   with the call's `modelRegistry`, the result has the standalone `Reformat:` line, `meta.json`
   ends `done` with `report`, and `session_shutdown` with chunks in flight leaves `interrupted`;
@@ -1630,8 +1714,8 @@ value, and calls `onEnd`; they set `limits` so that each runs in under 5 s. They
   `provider error` and `invalid request` each make that chunk `model error`, one with
   `timed out after` makes it `timed out`, and a retry sends only those chunks; standalone, a
   `find` that gives none, and a `streamSimple` that throws, each make that chunk `model error`;
-- standalone, at most 4 completions running at once, over 9 chunks of one task and over two
-  tasks, the `chunk` limit counted from each completion's place; more than 32 chunks all sent;
+  the `complete` call has the two arguments of [completion](#completion), and a non-integer
+  `chunk` limit reaches it rounded up;
 - a model that never answers: every chunk `timed out` at the `chunk` limit;
 - chunk files: one whose `chunkSha256` differs from its chunk's is not used and its chunk is sent
   again; one that does not parse gives its line in the result text; a task with every chunk
@@ -1663,6 +1747,19 @@ message, and a fallback worker MUST still post `ready`. In such a copy, a manife
 start a `Worker` from a plain JavaScript entry of the test that loads `lib/reformat-job.ts`
 through `jiti` with no alias, and find its `run` exported.
 
+Lock tests MUST set `identity` and the `lockRefresh` and `lockLease` limits through the seam, so
+that each runs in under 5 s, and cover: a read waiting for a held lock and taking it when
+released; holds asked for by two extension instances in one thread granted in order; a hold
+asked for within the same call's hold, part of it; a standalone task's first read waiting for
+the decision hold, which ends when `run` has returned its promise; a `.lock` not renewed for
+`lockLease`, one that does not parse, and a `.lock.break` not renewed, each taken over; a
+holder whose `.lock` another record replaced, losing its hold and starting no further rename;
+the holder record's fields; and leftover `.tmp` and `.lock-<token>` files removed by the next
+write. A lock test MUST start a real `Worker` that loads the lock module through `jiti` and
+takes, renews and releases one entry's lock in a loop while the test's thread does the same, and
+assert that no two holds overlap; and terminate a `Worker` that holds the lock, which the test's
+thread then takes after `lockLease`.
+
 ## 11. Normative references {#normative-references}
 
 - [WHATWG URL] URL Living Standard: URL parsing, serialisation and the host parser.
@@ -1675,11 +1772,12 @@ through `jiti` with no alias, and find its `run` exported.
 - [CommonMark] CommonMark Spec, version 0.31.2: Sections 6.1 (code spans) and 6.6 (raw HTML).
 - [pi-dent model-string] pi-dent-agent `specs/model-string.md`: Sections 1 to 4, the model string
   grammar, model classes, resolution, `fallback` and thinking precedence.
-- [pi-dent extension task API] pi-dent-agent `specs/extension-task-api.md`, version 2: its
-  sections Channel, `probe`, `register` with Joining, Extension job with Job worker, Job module,
-  Controller, Progress, Model completion, Settlement, Cancellation and stop grace and Job end,
-  `find` and `cancel`. Where pi-dent does not implement it, `probe` gets no answer and every
-  task runs standalone.
+- [pi-dent extension task API] pi-dent-agent `specs/extension-task-api.md`, API version 2, the
+  version answering on the channel `pi-dent:extension-task:v2`: its sections Channel, `probe`,
+  `register` with Joining, Extension job with Job worker, Job module, Controller, Progress,
+  Model completion, Settlement, Cancellation and stop grace and Job end, `find` and `cancel`.
+  Where pi-dent does not implement that version, `probe` gets no answer and every task runs
+  standalone.
 
 ## 12. Specification gaps {#specification-gaps}
 
@@ -1688,20 +1786,25 @@ through `jiti` with no alias, and find its `run` exported.
 - The `modelClasses` mapping is read at this extension's first `session_start`, not shared with
   pi-dent's boot snapshot, so after a configuration change the two can differ until reload.
 - A BOM is not considered in character decoding.
-- Two calls for one URL at once both fetch, and the later write replaces the earlier. Two
-  processes sharing a cache directory can both take over one orphaned task: the lock covers the
-  decision, not the task's first write.
-- The [entry lock](#entry-lock) relies on process ids: a dead holder whose id a new process took
-  keeps the lock until each waiter's signal fires, and a cache directory shared between machines
-  compares ids of different machines. Two takers that find one dead holder at once can each
-  remove a lock the other has just taken. Older versions of this extension take no lock.
+- Two calls for one URL at once both fetch, and the later write replaces the earlier.
+- The lease of the [entry lock](#entry-lock) compares a file's modification time with the
+  taker's clock: on a shared or network file system whose clocks differ from the taker's, a live
+  lock can be judged dead, or a dead one alive for longer than `lockLease`. A holder that cannot
+  renew for `lockLease`, its event loop blocked for example, loses its lock to another taker and
+  learns of it only at its next renewal or release, so the two can write the entry in between.
+- A call that waits for the lock of a holder that died, other than a job whose `onEnd` breaks
+  it, waits up to `lockLease`, and fails in its stage when that stage's bound comes first, as
+  `cache`'s `idle` bound of 10 s can.
+- `reformat.pid` is compared without the machine: a cache directory shared between machines, or
+  a process id reused after a restart, can make another process's running task count as this
+  process's, which is then orphaned at once and can be resumed beside it.
+- Older versions of this extension take no lock.
 - A cut write over an entry of an older version that holds `extracted.md` is not detected, because
   its `meta.json` has no `contentSha256`.
 - A task is shared within one job table of pi-dent only: another process, or a standalone
   instance, sharing the cache directory is kept off a running task only by the `orphan` rule,
   cannot join it, and after `orphan` can start a second one beside a task that stalled. Two job
-  tables in one process can each run a job of one entry, and a job worker then counts the other
-  table's holder of the entry's lock as dead.
+  tables in one process can each run a job of one entry.
 - Whether the job module loads in a job worker from inside an asar archive is unverified; where it
   does not, every job fails at its start, with the `notify` warning of [task](#reformat-task),
   and no task runs standalone instead.
@@ -1714,8 +1817,13 @@ through `jiti` with no alias, and find its `run` exported.
 - The host's documentation does not say that it awaits `session_shutdown` handlers, or for how
   long; its version 1.5.2 awaits them. Under a host that does not, a standalone task's
   `interrupted` write can be lost, and the task counts as orphaned instead.
-- A task whose last write outlasts the 1000 ms after its signal aborted is settled by pi-dent
-  with pi-dent's text, not this spec's, which `onEnd` then writes as its `report`.
+- A task's stop bound counts from the abort in its worker, pi-dent's stop grace from the cancel
+  on the main thread: when the abort reaches the worker later than the difference, pi-dent
+  settles the task with pi-dent's text, not this spec's, which `onEnd` then writes as its
+  `report`.
+- `onEnd` can run after the session of the call that registered the job has ended, or after a
+  child session's attempt has ended, when the extension context of that call can be stale; a
+  `notify` of the handler is then lost, unreported.
 - A stage that ignores its signal can go on after the watchdog settled the call, and a rename in
   flight when a write is cut can still land; the system resolver cannot be cancelled.
 - Text hidden by a foreground colour equal to the background colour is kept.

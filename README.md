@@ -39,7 +39,8 @@ cannot steer the agent into the local network.
   task that runs out of it, or is killed, resumes on the next `"action": "reformat"`. Without
   pi-dent, or when pi-dent's job workers are not available, the reformat runs in the same process
   with no task; `meta.json` and the `Reformat:` line of later calls show its state. Reads and
-  writes of a cache entry take a lock file, `.lock`, shared by threads and processes.
+  writes of a cache entry take a lock file, `.lock`, shared by threads and processes; it is a
+  lease, so the lock of a holder that died expires after 10 s.
 - **Limits:** `timeout` seconds per fetch call for fetch and extraction (default 300, no upper limit),
   10 s without progress in a network step; a call that passes one fails with an error naming the stage, or
   serves the old copy as `stale`. A new page whose extraction takes too long is served as plain text
