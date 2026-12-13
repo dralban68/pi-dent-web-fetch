@@ -5,7 +5,8 @@
  * does, and runs each job's module in the test's thread, as its worker would: it loads `module`
  * and calls its `run` with a clone of the job input and a fake controller whose `complete` runs
  * through the test's model registry. It records progress, settlements and `onEnd` calls, applies
- * the stop grace, and calls `onEnd` before a queued job's `run`.
+ * the stop grace, calls `onEnd` before a queued job's start without waiting for what it returns,
+ * and ends the main session as pi-dent's `session_shutdown` handler does (`endSession`).
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -59,9 +60,11 @@ export interface FakeJob {
   readonly settled: Promise<Settlement>;
   /** Resolves with what `onEnd` got once the job left the job table and what `onEnd` returned settled. */
   readonly ended: Promise<EndCall>;
+  /** Resolves once the job left the job table and `onEnd` returned, whatever it returned. */
+  readonly left: Promise<void>;
   /** `performance.now()` when the rows settled; 0 before. */
   settledAt: number;
-  /** Whether `run` was called (the start report). */
+  /** Whether `run` was called (the start report); `onEnd` gets it as it stood when the job left. */
   started: boolean;
   /** The stopping job it is queued behind; `undefined` when it started at once. */
   readonly queuedAfter: FakeJob | undefined;
@@ -82,8 +85,8 @@ export interface BusOptions {
   readonly silent?: boolean;
   /** Answers that replace pi-dent's for an action: the request gets what the function returns. */
   readonly answer?: Partial<Record<Action, (request: Record<string, unknown>) => unknown>>;
-  /** Modules by URL, loaded instead of importing the URL. */
-  readonly modules?: Readonly<Record<string, JobModule>>;
+  /** Modules by URL, loaded instead of importing the URL; a promise loads when it fulfils. */
+  readonly modules?: Readonly<Record<string, JobModule | Promise<JobModule>>>;
 }
 
 interface Internal {
@@ -94,6 +97,7 @@ interface Internal {
   readonly onEnd: ((end: EndCall) => unknown) | undefined;
   readonly settle: (value: Settlement) => void;
   readonly end: (value: EndCall) => void;
+  readonly setLeft: () => void;
   readonly setRan: (ran: Promise<unknown>) => void;
   workerStarted: boolean;
   left: boolean;
@@ -165,15 +169,20 @@ export function taskBus(options: BusOptions) {
     internal.settle(value);
   };
 
-  /** The job leaves the job table: `onEnd`, then the start of a job queued behind it (extension-task-api.md §4, §4.8). */
+  /**
+   * The job leaves the job table: `onEnd`, then the start of a job queued behind it, which waits
+   * for nothing `onEnd` returns (extension-task-api.md §4, §4.8). A start report after this
+   * changes nothing.
+   */
   const leave = (internal: Internal, terminated: boolean): void => {
     if (internal.left) return;
     internal.left = true;
     const { job } = internal;
+    const started = job.started;
     queueMicrotask(() =>
       detached(() => {
         void job.settled.then((value) => {
-          const end: EndCall = { ...value, started: job.started, terminated };
+          const end: EndCall = { ...value, started, terminated };
           let returned: unknown;
           try {
             returned = internal.onEnd?.(end);
@@ -181,6 +190,7 @@ export function taskBus(options: BusOptions) {
             endErrors.push(error);
           }
           log.push(`end ${job.taskId}`);
+          internal.setLeft();
           for (const next of jobs) {
             if (next.queuedAfter === job) queueMicrotask(() => detached(() => start(of(next))));
           }
@@ -206,6 +216,8 @@ export function taskBus(options: BusOptions) {
         : Promise.resolve(given);
     const ran = loaded.then(
       (module) => {
+        // A worker terminated before the start report runs none of its code.
+        if (internal.left) return undefined;
         const run = module?.run;
         if (typeof run !== "function") {
           finish(internal, {
@@ -340,6 +352,7 @@ export function taskBus(options: BusOptions) {
     const queuedAfter = live(key).find(isStopping);
     let settle: (value: Settlement) => void = () => {};
     let end: (value: EndCall) => void = () => {};
+    let setLeft: () => void = () => {};
     let setRan: (ran: Promise<unknown>) => void = () => {};
     const job: FakeJob = {
       taskId: `t${jobs.length + 1}`,
@@ -353,6 +366,9 @@ export function taskBus(options: BusOptions) {
       }),
       ended: new Promise((resolve) => {
         end = resolve;
+      }),
+      left: new Promise((resolve) => {
+        setLeft = resolve;
       }),
       settledAt: 0,
       started: false,
@@ -372,6 +388,7 @@ export function taskBus(options: BusOptions) {
           : undefined,
       settle,
       end,
+      setLeft,
       setRan,
       workerStarted: false,
       left: false,
@@ -452,6 +469,16 @@ export function taskBus(options: BusOptions) {
         result: `Extension task did not stop within ${STOP_GRACE_MS} ms of cancellation: ${reason}`,
       });
       leave(internal, true);
+    },
+    /**
+     * Ends the main session as pi-dent's `session_shutdown` handler does (extension-task-api.md
+     * §4.9): cancels every job with the cause of a `cancelAll`, and resolves once each has left the
+     * job table and its `onEnd` has returned, waiting for nothing `onEnd` returns.
+     */
+    async endSession(): Promise<void> {
+      const held = jobs.filter((job) => !of(job).left);
+      for (const job of held) cancelJob(of(job), "its task registry ended");
+      await Promise.all(held.map((job) => job.left));
     },
     /** Aborts a terminated job's `run` and waits for it to settle. */
     async reap(job: FakeJob): Promise<void> {

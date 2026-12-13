@@ -138,6 +138,114 @@ test("fake bus: a register behind a stopping job is queued, and onEnd comes befo
   assert.deepEqual(fake.log, ["start t1", "end t1", "start t2"]);
 });
 
+// specs/web-fetch.md#tests: pi-dent does not wait for what onEnd returns; only its synchronous part
+// comes before a queued job's start.
+test("fake bus: a queued job starts once onEnd returned, before the promise it returned settles", async () => {
+  const h = held();
+  const fake = taskBus({ registry, modules: h.modules });
+  let open: () => void = () => {};
+  const gate = new Promise<void>((settle) => {
+    open = settle;
+  });
+  emit(
+    fake.bus,
+    register("a", async () => {
+      fake.log.push("onEnd returned");
+      await gate;
+      fake.log.push("onEnd settled");
+    }),
+  );
+  await new Promise((next) => setImmediate(next));
+  emit(fake.bus, { action: "cancel", extension: "pi-dent-web-fetch", key: "k", reason: "stop" });
+  emit(fake.bus, register("b"));
+  const [first, queued] = fake.jobs;
+  assert.ok(first !== undefined && queued !== undefined);
+  h.release("a", { status: "cancelled", result: "stopped" });
+  await first.left;
+  await new Promise((next) => setImmediate(next));
+  assert.equal(queued.started, true);
+  assert.deepEqual(fake.log, ["start t1", "onEnd returned", "end t1", "start t2"]);
+  open();
+  await first.ended;
+  assert.deepEqual(fake.log.at(-1), "onEnd settled");
+});
+
+// specs/web-fetch.md#tests: a start report that comes after the job left sets no `started`, and a
+// terminated worker runs nothing.
+test("fake bus: a job that left before its module loaded never runs, and onEnd has started false", async () => {
+  let load: (module: JobModule) => void = () => {};
+  const loading = new Promise<JobModule>((settle) => {
+    load = settle;
+  });
+  let runs = 0;
+  const fake = taskBus({ registry, modules: { [MODULE]: loading } });
+  const ends: unknown[] = [];
+  emit(
+    fake.bus,
+    register("a", (end) => ends.push(end)),
+  );
+  await new Promise((next) => setImmediate(next));
+  const job = fake.jobs[0];
+  assert.ok(job !== undefined);
+  assert.deepEqual(fake.log, ["start t1"]);
+  fake.terminate(job);
+  load({
+    run: () => {
+      runs += 1;
+      return { status: "completed", result: "ran" };
+    },
+  });
+  await job.ended;
+  await job.ran;
+  assert.equal(runs, 0);
+  assert.equal(job.started, false);
+  assert.deepEqual(ends, [
+    {
+      status: "cancelled",
+      result: `Extension task did not stop within ${STOP_GRACE_MS} ms of cancellation: killed with Task kill`,
+      started: false,
+      terminated: true,
+    },
+  ]);
+});
+
+// specs/web-fetch.md#tests: the main session's end cancels every job; it returns once each left the
+// job table and its onEnd returned, whatever onEnd's promise does.
+test("fake bus: endSession cancels every job and returns once each left and its onEnd returned", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = held();
+  const fake = taskBus({ registry, modules: h.modules });
+  const ends: unknown[] = [];
+  emit(
+    fake.bus,
+    register("a", (end) => {
+      ends.push(end);
+      return new Promise(() => {});
+    }),
+  );
+  await new Promise((next) => setImmediate(next));
+  const job = fake.jobs[0];
+  assert.ok(job !== undefined);
+  let returned = false;
+  const ending = fake.endSession().then(() => {
+    returned = true;
+  });
+  assert.equal(job.cancelReason, "its task registry ended");
+  t.mock.timers.tick(STOP_GRACE_MS - 1);
+  await new Promise((next) => setImmediate(next));
+  assert.equal(returned, false);
+  t.mock.timers.tick(1);
+  await ending;
+  assert.deepEqual(ends, [
+    {
+      status: "cancelled",
+      result: `Extension task did not stop within ${STOP_GRACE_MS} ms of cancellation: its task registry ended`,
+      started: true,
+      terminated: true,
+    },
+  ]);
+});
+
 // specs/web-fetch.md#tests: a job cancelled before its start never runs; its onEnd has started false.
 test("fake bus: a queued job cancelled before its start settles and ends without running", async () => {
   const h = held();
