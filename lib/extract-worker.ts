@@ -1,7 +1,8 @@
 /**
  * Runs the extraction of specs/web-fetch.md#extraction-worker and its fallback in a worker thread,
  * so that the thread of `execute` stays free and a pathological page is stopped at its bound. The
- * worker is the same code as the in-thread extraction, loaded from `extract-worker-entry.ts`; the
+ * worker is the same code as the in-thread extraction, loaded from `extract-worker-entry.ts`
+ * through the plain JavaScript entry `extract-worker.mjs` (specs/web-fetch.md#package); the
  * fallback gets a new worker of its own, so the extraction it replaces cannot run alongside it.
  */
 
@@ -12,7 +13,6 @@ import type { Extracted } from "./extract.ts";
 import type { FallbackKind } from "./fallback.ts";
 import { errorMessage } from "./errors.ts";
 import { stepTimer } from "./timer.ts";
-import { typeStrippingOptions } from "./worker-options.ts";
 
 /** The extraction of a body (specs/web-fetch.md#content): the worker decodes it, then extracts. */
 export interface ExtractRequest {
@@ -62,7 +62,7 @@ interface WorkerMessage {
   readonly message?: unknown;
 }
 
-const ENTRY = new URL("./extract-worker-entry.ts", import.meta.url);
+const ENTRY = new URL("./extract-worker.mjs", import.meta.url);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -106,9 +106,7 @@ export function runInWorker<T>(
   if (signal?.aborted === true) return Promise.resolve({ outcome: "aborted" });
 
   return new Promise<WorkerSettled<T>>((resolve, reject) => {
-    // specs/web-fetch.md#package: installed under node_modules, the entry loads through the
-    // type-stripping hook, since a worker gets plain Node and not the host's loader.
-    const worker = new Worker(ENTRY, typeStrippingOptions(ENTRY));
+    const worker = new Worker(ENTRY);
     let cancelTimer: (() => void) | undefined;
     let settled = false;
 

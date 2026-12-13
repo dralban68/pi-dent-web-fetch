@@ -72,8 +72,9 @@ two segments when it starts with `@`, else its first — MUST be declared in `de
 `peerDependencies`.
 
 A worker thread of the package gets plain Node, not the host's module loader, and Node does not
-strip TypeScript types under `node_modules`: a worker whose entry is a `.ts` file of an install
-under `node_modules` MUST start with a loader hook, shipped in `lib/`, that strips them.
+strip TypeScript types under `node_modules`: each worker entry MUST be a plain JavaScript file of
+`lib/` that loads the package's TypeScript through `jiti`, and `jiti` MUST be declared in
+`dependencies` at an exact version.
 
 > Note (non-normative): a specifier that resolves only with the `devDependencies` installed, or
 > a peer entry point the host does not expose, works in a development checkout and fails a clean
@@ -1435,8 +1436,8 @@ module through `discoverAndLoadExtensions`, and assert one extension and no load
 or another test MUST statically scan `index.ts` and the files of `lib/` and assert that every
 bare specifier stated as a string literal — `node:` and relative paths excepted — names a
 package declared in `dependencies` or `peerDependencies`. A manifest test MUST start the
-extraction worker from a copy of `lib/` installed under a `node_modules` folder and get an
-extraction back.
+extraction worker from its entry in a copy of the package installed under a `node_modules`
+folder that holds the packages of `dependencies` only, and get an HTML extraction back.
 
 ## 11. Normative references {#normative-references}
 

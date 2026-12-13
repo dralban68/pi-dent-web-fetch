@@ -33,6 +33,7 @@
   "dependencies": {
     "@mozilla/readability": "0.6.0",
     "@truto/turndown-plugin-gfm": "1.0.7",
+    "jiti": "2.7.0",
     "jsonc-parser": "3.3.1",
     "linkedom": "0.18.15",
     "turndown": "7.2.5",

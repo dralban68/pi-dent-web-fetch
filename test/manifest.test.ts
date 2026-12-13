@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
-import { typeStrippingOptions } from "../lib/worker-options.ts";
+import { extract } from "../lib/extract.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
@@ -29,7 +29,7 @@ const runtimeFiles = (): string[] => [
   join(root, "index.ts"),
   ...readdirSync(join(root, "lib"), { recursive: true })
     .map(String)
-    .filter((path) => path.endsWith(".ts"))
+    .filter((path) => /\.(ts|mjs)$/.test(path))
     .map((path) => join(root, "lib", path)),
 ];
 
@@ -101,25 +101,25 @@ test("5.10 the extraction worker entry starts and extracts when installed under 
   const installed = join(stage, "node_modules", "pi-dent-web-fetch");
   cpSync(join(stage, "lib"), join(installed, "lib"), { recursive: true });
   cpSync(join(stage, "package.json"), join(installed, "package.json"));
-  const entry = pathToFileURL(join(installed, "lib", "extract-worker-entry.ts"));
-  // The options extract-worker.ts passes for that entry (plain Node cannot import the installed
-  // .ts module itself, so the repository's worker-options.ts computes them).
-  const worker = new Worker(entry, typeStrippingOptions(entry));
+  // The entry extract-worker.ts starts, with the options it passes: none.
+  const worker = new Worker(pathToFileURL(join(installed, "lib", "extract-worker.mjs")));
+  const page = `<!doctype html><html><head><title>Hi</title></head><body><article><h1>Hi</h1><p>${"Some body text. ".repeat(20)}</p></article></body></html>`;
   t.after(() => void worker.terminate());
   const reply = new Promise<unknown>((resolve, reject) => {
     worker.once("message", resolve);
     worker.once("error", reject);
     worker.once("exit", (code) => reject(new Error(`the worker exited with code ${code}`)));
   });
+  // HTML, so the extraction's lazily imported modules (linkedom, Readability) load from the install.
   worker.postMessage({
     type: "extract",
-    kind: "markdown",
-    body: Buffer.from("# Hi\n\nbody", "utf8"),
-    contentType: "text/markdown; charset=utf-8",
+    kind: "html",
+    body: Buffer.from(page, "utf8"),
+    contentType: "text/html; charset=utf-8",
     finalUrl: "https://example.test/",
   });
   assert.deepEqual(await reply, {
     type: "done",
-    extracted: { markdown: "# Hi\n\nbody", title: "Hi", notices: [] },
+    extracted: extract("html", page, "https://example.test/"),
   });
 });

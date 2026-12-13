@@ -1,8 +1,9 @@
 /**
  * The extraction worker's entry (specs/web-fetch.md#extraction-worker): decodes a body and runs
  * either the extraction or, for a worker stopped at its bound, its fallback, for each request the
- * host posts; it posts back its result or the reason it threw. Loaded by `extract-worker.ts` as a
- * worker thread; the host stops the thread at its bound.
+ * host posts; it posts back its result or the reason it threw. Loaded through jiti by
+ * `extract-worker.mjs`, the worker thread `extract-worker.ts` starts; the host stops the thread at
+ * its bound.
  */
 
 import { parentPort } from "node:worker_threads";
