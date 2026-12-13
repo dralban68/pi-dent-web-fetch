@@ -13,6 +13,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import fsp from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
@@ -1250,7 +1251,7 @@ const jobRecord = (jobId: string): string =>
   });
 
 // specs/web-fetch.md#reformat-task, specs/web-fetch.md#entry-lock: the onEnd handler.
-test("termination: onEnd breaks the job's .lock and .lock.break at once, writes nothing while a job of the key is live, then records interrupted", async (t) => {
+test("termination: onEnd breaks the job's .lock and .lock.break before it returns, writes nothing while a job of the key is live, then records interrupted", async (t) => {
   const s = await setup(t, 2, () => ({ hang: true }));
   const warnings: string[] = [];
   const fake = busFor(s);
@@ -1264,15 +1265,17 @@ test("termination: onEnd breaks the job's .lock and .lock.break at once, writes 
   const onEnd = fake.requests.find((request) => request.action === "register")?.onEnd as (
     end: unknown,
   ) => Promise<void>;
-  // While the job is live, the handler breaks its `.lock.break` and writes nothing.
+  // While the job is live, the handler breaks its `.lock.break` before it returns, and writes nothing.
   await writeFile(breaking, jobRecord(jobId));
-  await onEnd({ status: "cancelled", result: "early", started: true, terminated: true });
-  assert.equal(await exists(breaking), false);
+  const live = onEnd({ status: "cancelled", result: "early", started: true, terminated: true });
+  assert.equal(existsSync(breaking), false);
+  await live;
   assert.equal((await s.meta()).reformat.state, "running");
-  // For a job that never started, it breaks its `.lock` and takes no hold.
+  // For a job that never started, it breaks its `.lock` before it returns, and takes no hold.
   await writeFile(lock, jobRecord(jobId));
-  await onEnd({ status: "cancelled", result: "early", started: false, terminated: false });
-  assert.equal(await exists(lock), false);
+  const never = onEnd({ status: "cancelled", result: "early", started: false, terminated: false });
+  assert.equal(existsSync(lock), false);
+  await never;
   assert.equal((await s.meta()).reformat.state, "running");
   // Its worker is terminated with a fresh `.lock` of its jobId left: broken at once, well within `lockLease`.
   await writeFile(lock, jobRecord(jobId));
@@ -1289,6 +1292,94 @@ test("termination: onEnd breaks the job's .lock and .lock.break at once, writes 
   assert.deepEqual(warnings, []);
   await fake.reap(job);
 });
+
+// specs/web-fetch.md#reformat-task: only what onEnd does before it returns comes before the start of
+// a job queued behind it; it breaks the job's locks in that part.
+test("termination: a job queued behind a terminated job finds neither of its .lock and .lock.break at its start", async (t) => {
+  const s = await setup(t, 2);
+  const lock = join(s.dir, ".lock");
+  const breaking = join(s.dir, ".lock.break");
+  const PROBE = "file:///fake/probe-job.ts";
+  let seen: { breaking: boolean; lock: boolean } | undefined;
+  const modules: Record<string, JobModule> = {
+    // A worker that never sees its abort, and that this thread need not stop: it does nothing.
+    [JOB_MODULE]: { run: () => new Promise(() => {}) },
+    [PROBE]: {
+      run: () => {
+        seen = { breaking: existsSync(breaking), lock: existsSync(lock) };
+        return { status: "completed", result: "probed" };
+      },
+    },
+  };
+  const fake = busFor(s, { modules });
+  await s.go({}, { events: fake.bus, notify: () => {} });
+  const job = fake.jobs[0];
+  assert.ok(job !== undefined);
+  await flushUntil(() => job.started);
+  const jobId = (job.input as { jobId: string }).jobId;
+  // The job is stopping, a job of its key is queued behind it, and its worker left both files.
+  await writeFile(breaking, jobRecord(jobId));
+  await writeFile(lock, jobRecord(jobId));
+  fake.kill(job);
+  fake.bus.emit(CHANNEL, {
+    action: "register",
+    extension: EXTENSION,
+    label: "probe",
+    key: job.key,
+    module: PROBE,
+    input: {},
+  });
+  const queued = fake.jobs[1];
+  assert.equal(queued?.queuedAfter, job);
+  fake.terminate(job);
+  await queued.ended;
+  assert.deepEqual(seen, { breaking: false, lock: false });
+  await job.ended;
+});
+
+// specs/web-fetch.md#reformat-task: onEnd of a job cancelled at the session's end can follow this
+// extension's session_shutdown, and can be waiting when it runs: from then, it rejects with what it
+// reports instead of using the call's notify.
+for (const order of ["this extension's handler first", "pi-dent's handler first"]) {
+  test(`termination: at the session's end, ${order}, onEnd rejects with its write failure and sends nothing through notify`, async (t) => {
+    const s = await setup(t, 1, () => ({ hang: true }));
+    const warnings: string[] = [];
+    const fake = busFor(s);
+    const limits = { lockRefresh: 50, lockLease: 200, stop: 100 };
+    await s.go({}, { events: fake.bus, notify: (message) => warnings.push(message), limits });
+    await until(async () => (await s.meta()).reformat?.state === "running");
+    const job = fake.jobs[0];
+    assert.ok(job !== undefined);
+    const lock = join(s.dir, ".lock");
+    // Another process holds `.lock` and keeps renewing it: the handler's write fails.
+    await writeFile(lock, jobRecord("another job"), { flag: "wx" });
+    const renew = setInterval(() => {
+      const now = new Date();
+      void utimes(lock, now, now).catch(() => {});
+    }, 20);
+    t.after(() => clearInterval(renew));
+    if (order === "pi-dent's handler first") {
+      await fake.endSession();
+      await s.instance.shutdown();
+    } else {
+      await s.instance.shutdown();
+      await fake.endSession();
+    }
+    await job.ended;
+    clearInterval(renew);
+    const holder = JSON.parse(await readFile(lock, "utf8"));
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(
+      fake.endErrors.map((error) => (error instanceof Error ? error.message : error)),
+      [
+        `Cannot record the interrupted state in ${join(s.dir, "meta.json")}: the lock ${lock} is held by process ${holder.pid}, thread ${holder.thread}, since ${holder.takenAt}.`,
+      ],
+    );
+    assert.equal((await s.meta()).reformat.state, "running");
+    await rm(lock);
+    await fake.reap(job);
+  });
+}
 
 // specs/web-fetch.md#reformat-task, specs/web-fetch.md#entry-lock: the onEnd write whose wait ends
 // reports the held-lock reason.

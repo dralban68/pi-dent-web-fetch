@@ -95,6 +95,8 @@ export interface ReformatInstance {
   standalone(work: (signal: AbortSignal) => Promise<unknown>): void;
   /** Aborts the standalone tasks (`session_shutdown`) and waits for them to settle. */
   shutdown(): Promise<void>;
+  /** Whether `shutdown` was called: the calls' contexts can be stale from then. */
+  readonly ended: boolean;
   /** Resolves once every standalone task started so far has settled. */
   idle(): Promise<void>;
 }
@@ -103,8 +105,12 @@ export function createReformatInstance(): ReformatInstance {
   const places = new CompletionPlaces();
   const tasks = new Map<AbortController, Promise<unknown>>();
   let order = 0;
+  let ended = false;
   return {
     places,
+    get ended() {
+      return ended;
+    },
     nextOrder: () => {
       order += 1;
       return order;
@@ -115,6 +121,7 @@ export function createReformatInstance(): ReformatInstance {
       tasks.set(controller, running);
     },
     async shutdown() {
+      ended = true;
       const running = [...tasks.entries()];
       for (const [controller] of running) controller.abort(new Error(SESSION_ENDED));
       await Promise.allSettled(running.map(([, task]) => task));
@@ -526,9 +533,10 @@ function jobEnd(value: unknown): JobEnd {
 
 /**
  * The `onEnd` handler of a job (specs/web-fetch.md#reformat-task), on the main thread: breaks the
- * locks the job left, then records `interrupted` for a job that started and left `running` with no
- * task running for the entry; reports a job that could not start and every failure through `notify`,
- * or, when the registering call had no UI, by rejecting with them once done.
+ * locks the job left before it returns, then records `interrupted` for a job that started and left
+ * `running` with no task running for the entry; reports a job that could not start and every
+ * failure through `notify`, or, when the registering call had no UI or this extension's
+ * `session_shutdown` has run, by rejecting with them once done.
  */
 async function onJobEnd(
   input: StageInput,
@@ -537,8 +545,11 @@ async function onJobEnd(
   value: unknown,
 ): Promise<void> {
   const failures: string[] = [];
+  // pi-dent starts a job queued behind this one once the handler returns: up to its first wait,
+  // `endJob` breaks the job's locks with synchronous calls.
   await endJob(input, job, bus, jobEnd(value), (line) => {
-    if (input.notify === undefined) failures.push(line);
+    // After `session_shutdown`, the registering call's context can be stale.
+    if (input.notify === undefined || input.instance.ended) failures.push(line);
     else input.notify(`pi-dent-web-fetch: ${line}`);
   });
   // pi-dent reports the rejection as its diagnostic.
@@ -559,6 +570,7 @@ async function endJob(
     limits: { lockRefresh: job.limits.lockRefresh, lockLease: job.limits.lockLease },
   };
   try {
+    // Its synchronous part runs before this handler's first wait.
     await breakJobLocks(paths.dir, job.jobId, scope);
   } catch (error) {
     const reason = error instanceof EntryLockError ? error.reason : errorMessage(error);
