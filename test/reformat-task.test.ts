@@ -594,6 +594,7 @@ test("refetch: through pi-dent, the previous job is cancelled and a new one queu
   s.server.route("/doc", text(body(3)));
   await s.go({ action: "fetch", refresh: true });
   hang = false;
+  const before = fake.actions().length;
   const second = await s.go({}, { events: fake.bus });
   assert.deepEqual(second.details.task, { taskId: "t2", joined: false });
   assert.ok(
@@ -601,7 +602,13 @@ test("refetch: through pi-dent, the previous job is cancelled and a new one queu
       "Reformat task for the previous extraction stopped; a new task started.",
     ),
   );
-  assert.deepEqual(fake.actions().slice(-4), ["probe", "find", "cancel", "register"]);
+  // The stopped job's `onEnd` can ask `find` before the call returns: only the call's own requests.
+  assert.deepEqual(fake.actions().slice(before, before + 4), [
+    "probe",
+    "find",
+    "cancel",
+    "register",
+  ]);
   const cancel = fake.requests.find((request) => request.action === "cancel");
   assert.deepEqual(cancel, {
     action: "cancel",
