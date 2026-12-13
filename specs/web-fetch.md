@@ -1177,8 +1177,13 @@ returns.
   pi-dent with pi-dent's text, and its worker is terminated, running none of its code after that.
 - When a job has left the job table, and before a job queued behind it starts, pi-dent calls the
   `onEnd` of its creating request on the main thread with `{ status, result, started, terminated }`:
-  the rows' status and result, `started` `false` when `run` was never called, and `terminated`
-  `true` when the stop grace settled the rows.
+  the rows' status and result, `started` `true` when the report that `run` was called arrived
+  before the job left the job table, and `terminated` `true` when the stop grace settled the rows.
+  pi-dent does not wait for the promise `onEnd` returns: only what `onEnd` does before it returns
+  comes before the start of the queued job.
+- At the end of the main session, pi-dent cancels every job, and calls the `onEnd` of each before
+  its own `session_shutdown` handler returns, which can be after this extension's
+  `session_shutdown` handler.
 
 The tool MUST use `extension` `pi-dent-web-fetch`; as `key` the entry key, the absolute path of
 the entry directory; as `label` `Reformat <canonical URL> (<model>)`; as `toolCallId` the call's;
@@ -1494,9 +1499,11 @@ files written stay, so a later call with `action` `reformat` resumes from them:
 | pi-dent terminates the job's worker, or the worker fails or exits before `run` returns | The `onEnd` write (below)                                                                                       | by pi-dent  |
 | The process dies                                                                       | None: `running` until orphaned ([reuse and resume](#reuse))                                                     | not settled |
 
-The `onEnd` handler of a job runs on the main thread. First, when `.lock.break` or `.lock` holds
-a record whose `job` is the job input's `jobId`, it breaks that file at once, `.lock.break`
-first ([entry lock](#entry-lock)). Then,
+The `onEnd` handler of a job runs on the main thread. First, before it returns and with no wait,
+when `.lock.break` or `.lock` holds a record whose `job` is the job input's `jobId`, it breaks that
+file, `.lock.break` first ([entry lock](#entry-lock)), so that a job queued behind it finds
+neither at its start; only while another taker's live `.lock.break` keeps it from breaking `.lock`
+does it wait, as for its write. Then,
 when `started` is `true` and no task runs for the entry ([reuse and resume](#reuse)), it takes
 the entry's lock, checks again that no task runs for the entry, and, when `reformat` is `running`
 with the job input's `model`, `sourceSha256` and `pid`, writes `meta.json` with `state`
@@ -1505,10 +1512,12 @@ and `status` is `failed`, the job could not start, and the entry is unchanged. W
 registered the job had a UI, the extension MUST send through `notify` at level `warning`
 `pi-dent-web-fetch: <result>` for a job that could not start, and
 `pi-dent-web-fetch: Cannot record the interrupted state in <absolute path of meta.json>: <reason>.`
-when the handler's write fails. When that call had no UI, the promise the handler returns MUST
-reject, once the handler is done, with an error whose message is the texts it would have sent
-through `notify`, each without its `pi-dent-web-fetch: ` prefix, one per line, so that pi-dent
-reports its diagnostic ([pi-dent extension task API]); with nothing to report, it fulfils.
+when the handler's write fails. When that call had no UI, and for a text the handler reports
+after this extension's `session_shutdown` handler has run, when that call's context can be
+stale, the promise the handler returns MUST reject, once the handler is done, with an error whose
+message is the texts it did not send through `notify`, each without its `pi-dent-web-fetch: `
+prefix, one per line, so that pi-dent reports its diagnostic ([pi-dent extension task API]); with
+nothing to report so, it fulfils.
 
 ### 7.8 Progress and settlement {#reformat-progress}
 
@@ -1822,8 +1831,9 @@ Reformat task tests MUST pass a fake event bus as `events` that answers `probe`,
 `register` and `cancel` as [reuse and resume](#reuse) describes, calls the job module's `run` in
 the test's thread with the job input and a fake controller, records progress and the settled
 value, and calls `onEnd`; they set `limits` so that each runs in under 5 s. The fake bus models
-stopping and queued jobs and calls `onEnd` before a queued job's `run`, and has tests of its own
-for that. They MUST cover:
+stopping and queued jobs, calls `onEnd` before a queued job's start without waiting for what it
+returns, sets `started` only for a `run` called before the job left, and models the main
+session's end ([reuse and resume](#reuse)); it has tests of its own for that. They MUST cover:
 
 - start: a call with `action` `reformat` returns the entry with `task <taskId> started` and
   `details.task` before any chunk settles; the `register` request's `extension`, `label`, `key`,
@@ -1837,10 +1847,13 @@ for that. They MUST cover:
   with the replaced line, one whose entry became reusable settles `completed`, and one whose
   entry is `running` with another `pid` and a recent `updatedAt` settles `cancelled` with its
   line, each writing nothing;
-- termination: an `onEnd` with `terminated` `true` breaks a `.lock` of its `jobId` at once and
+- termination: an `onEnd` with `terminated` `true` breaks a `.lock` and a `.lock.break` of its
+  `jobId` before it returns, so that a job queued behind it finds neither at its start, and
   leaves `interrupted` with its `result` as `report`, and writes nothing while a job of the key
-  is live; an `onEnd` with `started` `false` and `failed` sends its `notify` warning; a
-  `running` entry of this process's `pid` with no task running for it is resumed at once;
+  is live; an `onEnd` with `started` `false` and `failed` sends its `notify` warning; an `onEnd`
+  of a job cancelled at the session's end after this extension's `session_shutdown` rejects with
+  its write failure and sends nothing through `notify`; a `running` entry of this process's `pid`
+  with no task running for it is resumed at once;
 - unexpected answers: a `find` and a `cancel` answered `{ ok: false, error }`, with a wrong
   shape, and a `cancel` answered `cancelled` `false`, each the tool error, with no `register`;
 - stop bound: a last write after an abort, and one after the budget is reached, whose lock is
@@ -1946,7 +1959,9 @@ asked for within the same call's hold, part of it; a standalone task's first rea
 the decision hold, which ends when `run` has returned its promise; a `.lock` not renewed for
 `lockLease`, one that does not parse, and a `.lock.break` not renewed, each taken over; a
 holder whose `.lock` another record replaced between two renames of a write, losing its hold
-before the next rename; a `.lock` created but left empty, judged by the lease; an `onEnd` breaking a `.lock.break` of its `jobId` at once; the holder
+before the next rename; a `.lock` created but left empty, judged by the lease; an `onEnd`
+breaking a `.lock.break` and a `.lock` of its `jobId` before it returns, and leaving a `.lock`
+that another taker created while it was breaking; the holder
 record's fields; and leftover `.tmp` files removed by the next write. A lock test MUST start a real `Worker` that loads the lock module through `jiti` and
 takes, renews and releases one entry's lock in a loop while the test's thread does the same, and
 assert that no two holds overlap; and terminate a `Worker` that holds the lock, which the test's
@@ -2021,9 +2036,9 @@ thread then takes after `lockLease`.
   on the main thread: when the abort reaches the worker later than the difference, pi-dent
   settles the task with pi-dent's text, not this spec's, which `onEnd` then writes as its
   `report`.
-- `onEnd` can run after the session of the call that registered the job has ended, or after a
-  child session's attempt has ended, when the extension context of that call can be stale; a
-  `notify` of the handler is then lost, unreported.
+- `onEnd` can run after a child session's attempt has ended, when the extension context of the
+  call that registered the job can be stale though this extension's `session_shutdown` handler
+  has not run; a `notify` of the handler is then lost, unreported.
 - A stage that ignores its signal can go on after the watchdog settled the call, and a rename in
   flight when a write is cut can still land; the system resolver cannot be cancelled.
 - Text hidden by a foreground colour equal to the background colour is kept.
