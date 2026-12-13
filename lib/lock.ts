@@ -56,6 +56,8 @@ export interface HoldScope {
   readonly limits?: LockLimits | undefined;
   /** The job input's `jobId`, for the holds of a job. */
   readonly job?: string | null | undefined;
+  /** For the `onEnd` handler: the `jobId` of the job that ended, whose `.lock` and `.lock.break` are dead. */
+  readonly endedJob?: string | undefined;
   /** Reports a `.lock` that could not be removed; a process warning when absent. */
   readonly notice?: ((text: string) => void) | undefined;
 }
@@ -427,6 +429,7 @@ interface Taker {
   readonly refreshMs: number;
   readonly leaseMs: number;
   readonly signal: AbortSignal | undefined;
+  readonly endedJob: string | undefined;
 }
 
 /** Takes `.lock` of the entry at `dir`, which it then holds, for one hold. */
@@ -444,6 +447,7 @@ async function takeHold(
     refreshMs: scope.limits?.lockRefresh ?? LOCK_LIMITS.lockRefresh,
     leaseMs: scope.limits?.lockLease ?? LOCK_LIMITS.lockLease,
     signal,
+    endedJob: scope.endedJob,
   };
   const lease = await acquire(taker, read);
   return new Hold(dir, lease === "missing" ? undefined : lease, releaseTurn, scope);
@@ -491,12 +495,16 @@ async function create(path: string, bytes: Buffer): Promise<"created" | "exists"
 
 type Seen = { readonly bytes: Buffer; readonly dead: boolean } | "gone";
 
-/** The content of `path` and whether its lease is dead by this thread's clock; `gone` when absent. */
-async function inspect(path: string, leaseMs: number): Promise<Seen> {
+/**
+ * The content of `path` and whether it is dead: its lease by this thread's clock, or its record of
+ * the job that ended (specs/web-fetch.md#entry-lock); `gone` when absent.
+ */
+async function inspect(path: string, taker: Taker): Promise<Seen> {
   try {
     const bytes = await readFile(path);
     const info = await stat(path);
-    return { bytes, dead: Date.now() - info.mtimeMs > leaseMs };
+    const ended = taker.endedJob !== undefined && parseHolder(bytes)?.job === taker.endedJob;
+    return { bytes, dead: ended || Date.now() - info.mtimeMs > taker.leaseMs };
   } catch (error) {
     if (errorCode(error) === "ENOENT") return "gone";
     throw error;
@@ -530,7 +538,7 @@ async function acquire(taker: Taker, read: boolean): Promise<Lease | "missing"> 
         if (read) return "missing";
         throw new Error(`the entry directory ${taker.dir} does not exist`);
       }
-      const seen = await inspect(lockPath, taker.leaseMs);
+      const seen = await inspect(lockPath, taker);
       if (seen === "gone") continue;
       if (!seen.dead) {
         if (taker.signal?.aborted === true) throw await waitEnded(taker.dir);
@@ -556,7 +564,7 @@ async function breakDead(taker: Taker, lockPath: string, judged: Buffer): Promis
   const made = await create(breakPath, mine);
   if (made === "missing") throw new Error(`the entry directory ${taker.dir} does not exist`);
   if (made === "exists") {
-    const seen = await inspect(breakPath, taker.leaseMs);
+    const seen = await inspect(breakPath, taker);
     if (seen === "gone") return;
     if (seen.dead) await removeIfUnchanged(breakPath, seen.bytes);
     else if (taker.signal?.aborted === true) throw await waitEnded(taker.dir);
@@ -566,7 +574,7 @@ async function breakDead(taker: Taker, lockPath: string, judged: Buffer): Promis
   const lease = new Lease(breakPath, mine, taker.refreshMs);
   let failure: unknown;
   try {
-    const again = await inspect(lockPath, taker.leaseMs);
+    const again = await inspect(lockPath, taker);
     if (again !== "gone" && again.dead && again.bytes.equals(judged)) {
       await removeIfUnchanged(lockPath, judged);
     }
@@ -577,4 +585,43 @@ async function breakDead(taker: Taker, lockPath: string, judged: Buffer): Promis
   if (failure !== undefined) throw failure;
   // `.lock.break` left behind dies by its lease; this hold fails rather than go on unreported.
   if (left !== undefined) throw new Error(`cannot remove ${breakPath}: ${left}`);
+}
+
+/**
+ * The `onEnd` handler's first step (specs/web-fetch.md#reformat-task): breaks, at once,
+ * `.lock.break` and then `.lock` of the entry at `dir` when its record has `job` as `job`, the job's
+ * worker having exited (specs/web-fetch.md#entry-lock). Waits at most twice `lockLease` for another
+ * breaker; fails with `EntryLockError`.
+ */
+export async function breakJobLocks(
+  dir: string,
+  job: string,
+  scope: Pick<HoldScope, "identity" | "limits"> = {},
+): Promise<void> {
+  const leaseMs = scope.limits?.lockLease ?? LOCK_LIMITS.lockLease;
+  const taker: Taker = {
+    dir: resolve(dir),
+    identity: scope.identity ?? { pid: process.pid, thread: threadId },
+    job: null,
+    refreshMs: scope.limits?.lockRefresh ?? LOCK_LIMITS.lockRefresh,
+    leaseMs,
+    signal: AbortSignal.timeout(2 * leaseMs),
+    endedJob: job,
+  };
+  const ofJob = (seen: Seen): seen is Exclude<Seen, "gone"> =>
+    seen !== "gone" && parseHolder(seen.bytes)?.job === job;
+  try {
+    const breakPath = join(taker.dir, ".lock.break");
+    const held = await inspect(breakPath, taker);
+    if (ofJob(held)) await removeIfUnchanged(breakPath, held.bytes);
+    const lockPath = join(taker.dir, ".lock");
+    for (;;) {
+      const seen = await inspect(lockPath, taker);
+      if (!ofJob(seen)) return;
+      await breakDead(taker, lockPath, seen.bytes);
+    }
+  } catch (error) {
+    if (error instanceof EntryLockError) throw error;
+    throw new EntryLockError(taker.dir, errorMessage(error));
+  }
 }
