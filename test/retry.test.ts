@@ -10,6 +10,8 @@ import { call, resultText, startServer, tempDir, type TestServer } from "./helpe
 const DOC = "# Doc\n\nSome text.\n";
 /** A short `backoff` (specs/web-fetch.md#test-seam), so a retry waits a few ms. */
 const FAST = { backoff: 5 } as const;
+/** An `idle` the first attempt passes on purpose, and the second, answered at once, never reaches. */
+const SECOND_IDLE = 1000;
 
 function ok(res: ServerResponse): void {
   res.writeHead(200, { "content-type": "text/markdown; charset=utf-8" });
@@ -110,18 +112,25 @@ test("retries: a 429 with Retry-After 1 waits at least 1 s", async (t) => {
 // specs/web-fetch.md#retries: an IMF-fixdate is a valid Retry-After; past the deadline, no retry.
 test("retries: a Retry-After IMF-fixdate an hour ahead fails after one attempt, naming its delay", async (t) => {
   const server = await startServer(t);
-  const date = new Date(Date.now() + 3_600_000).toUTCString();
+  const cwd = await tempDir(t);
+  const before = Date.now();
+  // A whole second, so the header states it exactly.
+  const at = Math.ceil(before / 1000) * 1000 + 3_600_000;
+  const date = new Date(at).toUTCString();
   const times = sequence(server, "/doc", [status(429, { "retry-after": date }), ok]);
-  const error: unknown = await call(
-    await tempDir(t),
-    { url: `${server.origin}/doc` },
-    { limits: FAST },
-  ).catch((caught: unknown) => caught);
-  assert.ok(error instanceof Error);
-  assert.match(
-    error.message,
-    new RegExp(`^WebFetch: HTTP 429 from ${server.origin}/doc \\(Retry-After 3(599|600) s\\)$`),
+  const error: unknown = await call(cwd, { url: `${server.origin}/doc` }, { limits: FAST }).catch(
+    (caught: unknown) => caught,
   );
+  const after = Date.now();
+  assert.ok(error instanceof Error);
+  const match = new RegExp(
+    `^WebFetch: HTTP 429 from ${server.origin}/doc \\(Retry-After (\\d+) s\\)$`,
+  ).exec(error.message);
+  assert.ok(match !== null, error.message);
+  // The delay is the date minus the time it was parsed, between `before` and `after`.
+  const delay = Number(match[1]);
+  assert.ok(delay >= Math.ceil((at - after) / 1000), `delay ${delay}`);
+  assert.ok(delay <= Math.ceil((at - before) / 1000), `delay ${delay}`);
   assert.equal(times.length, 1);
 });
 
@@ -135,6 +144,25 @@ test("retries: a Retry-After in asctime form is ignored, and the backoff applies
   const result = await call(await tempDir(t), { url: `${server.origin}/doc` }, { limits: FAST });
   assert.equal(result.details.status, "fetched");
   assert.equal(times.length, 2);
+});
+
+// specs/web-fetch.md#retries: seconds above 9007199254740991 are not valid and are ignored.
+test("retries: a Retry-After of seconds above 9007199254740991 is ignored; that number is valid", async (t) => {
+  const server = await startServer(t);
+  const cwd = await tempDir(t);
+  for (const value of ["9007199254740992", "9".repeat(400)]) {
+    const times = sequence(server, `/n${value.length}`, [
+      status(429, { "retry-after": value }),
+      ok,
+    ]);
+    const result = await call(cwd, { url: `${server.origin}/n${value.length}` }, { limits: FAST });
+    assert.equal(result.details.status, "fetched", value);
+    assert.equal(times.length, 2, value);
+  }
+  sequence(server, "/max", [status(429, { "retry-after": "9007199254740991" }), ok]);
+  await assert.rejects(call(cwd, { url: `${server.origin}/max` }, { limits: FAST }), {
+    message: `WebFetch: HTTP 429 from ${server.origin}/max (Retry-After 9007199254740991 s)`,
+  });
 });
 
 // specs/web-fetch.md#retries: a Retry-After that ends past the deadline makes no retry.
@@ -211,12 +239,66 @@ test("retries: a hop that sends no headers past request, then a 200, is fetched"
   const result = await call(
     await tempDir(t),
     { url: `${server.origin}/doc` },
-    { limits: { ...FAST, idle: 200 }, onUpdate },
+    { limits: { ...FAST, idle: SECOND_IDLE }, onUpdate },
   );
   assert.equal(result.details.status, "fetched");
   assert.equal(result.details.attempts, 2);
   const retry = updates.find((update) => update.details.stage === "retry");
   assert.equal(retry?.details.cause, "timed out in request");
+});
+
+// specs/web-fetch.md#retries: the bound of `body` before the body's first byte makes a retry.
+test("retries: a hop that sends its headers and no body byte past body, then a 200, is fetched", async (t) => {
+  const server = await startServer(t);
+  sequence(server, "/doc", [
+    (res) => {
+      res.writeHead(200, { "content-type": "text/markdown" });
+      res.flushHeaders();
+    },
+    ok,
+  ]);
+  const { updates, onUpdate } = recorder();
+  const result = await call(
+    await tempDir(t),
+    { url: `${server.origin}/doc` },
+    { limits: { ...FAST, idle: SECOND_IDLE }, onUpdate },
+  );
+  assert.equal(result.details.status, "fetched");
+  assert.equal(result.details.attempts, 2);
+  const retry = updates.find((update) => update.details.stage === "retry");
+  assert.equal(retry?.details.cause, "timed out in body");
+});
+
+// specs/web-fetch.md#retries: a failed response's body is discarded and its connection closed.
+test("retries: a failed response's connection is closed before the server sends its body", async (t) => {
+  const server = await startServer(t);
+  const chunk = Buffer.alloc(64 * 1024, 0x61);
+  const chunks = 512;
+  let closed: (finished: boolean) => void = () => {};
+  const ended = new Promise<boolean>((done) => {
+    closed = done;
+  });
+  server.route("/doc", (_req, res) => {
+    res.writeHead(404, {
+      "content-type": "text/plain",
+      "content-length": String(chunk.length * chunks),
+    });
+    res.on("close", () => closed(res.writableFinished));
+    let sent = 0;
+    const pump = (): void => {
+      while (sent < chunks) {
+        sent += 1;
+        if (!res.write(chunk)) {
+          res.once("drain", pump);
+          return;
+        }
+      }
+      res.end();
+    };
+    pump();
+  });
+  await assert.rejects(call(await tempDir(t), { url: `${server.origin}/doc` }), /HTTP 404/);
+  assert.equal(await ended, false, "the client closed the connection before the 32 MiB body ended");
 });
 
 // specs/web-fetch.md#retries: a resolution error of code EAI_AGAIN is retried.

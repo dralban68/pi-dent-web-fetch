@@ -42,13 +42,16 @@ const IMF_FIXDATE =
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /**
- * The delay of a valid `Retry-After` in whole seconds (specs/web-fetch.md#retries): digits only, or
+ * The delay of a valid `Retry-After` in whole seconds (specs/web-fetch.md#retries): digits only, a safe integer, or
  * an IMF-fixdate minus `now`, at least 0, rounded up; null for any other value.
  */
 export function retryAfterSeconds(value: string | null, now: number): number | null {
   if (value === null) return null;
   const text = value.trim();
-  if (/^\d+$/.test(text)) return Number(text);
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isSafeInteger(seconds) ? seconds : null;
+  }
   const match = IMF_FIXDATE.exec(text);
   if (match === null) return null;
   const [, day, month, year, hour, minute, second] = match;
