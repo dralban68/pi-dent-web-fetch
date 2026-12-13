@@ -48,7 +48,7 @@ import {
 import { timeoutNotice, type FallbackKind } from "./fallback.ts";
 import { fetchPage, systemResolver, type FetchResponse, type Resolver } from "./http.ts";
 import { chooseLocation, relativeUnder, type CacheLocation } from "./location.ts";
-import type { EventBus } from "./extension-task.ts";
+import { TaskApiError, type EventBus } from "./extension-task.ts";
 import {
   NOTICE_NO_TEXT,
   NOTICE_PAGE_LIMIT,
@@ -63,10 +63,11 @@ import type { Registry } from "./reformat.ts";
 import {
   TASK_LIMITS,
   createReformatInstance,
+  entryKey,
   entryState,
   isOrphaned,
   reformatStage,
-  runsInProcess,
+  taskRunsFor,
   type ReformatInstance,
   type StageInput,
   type StageOutcome,
@@ -992,6 +993,7 @@ async function runCall(
 
   let final = served.entry;
   let task: TaskDetails | null = null;
+  let live: boolean | undefined;
   // specs/web-fetch.md#reformat-model: only `action` `reformat` requests the reformat.
   if (call.action === "reformat") {
     if (staleAfterTimeout) notices.push("Reformat skipped: the fetch timed out.");
@@ -1013,6 +1015,7 @@ async function runCall(
       });
       final = started.entry;
       task = started.task;
+      live = started.live;
       notices.push(...started.notices);
     }
   }
@@ -1032,11 +1035,14 @@ async function runCall(
   const shown = preview(final.content);
   let state: string;
   if (task === null) {
-    // specs/web-fetch.md#reuse: without a bus, a `running` state with no task of this process can be orphaned.
+    // specs/web-fetch.md#reuse: a `running` state with no task running for the entry can be orphaned.
+    if (live === undefined && meta.reformat?.state === "running") {
+      live = taskRuns(paths, options.events, call.action, notices);
+    }
     const orphaned = isOrphaned(
       meta.reformat,
       options.limits?.orphan ?? TASK_LIMITS.orphan,
-      runsInProcess(paths),
+      live === true,
       callIdentity(options).pid,
     );
     state = entryState(meta, orphaned);
@@ -1076,6 +1082,25 @@ async function runCall(
     shown,
   );
   return { content: [{ type: "text", text }], details };
+}
+
+/**
+ * Whether a task runs for the entry (specs/web-fetch.md#reuse): an unexpected `find` answer is the tool
+ * error in a call with `action` `reformat`, and a notice reporting no job in one with `fetch`.
+ */
+function taskRuns(
+  paths: EntryPaths,
+  events: EventBus | undefined,
+  action: "fetch" | "reformat",
+  notices: string[],
+): boolean {
+  try {
+    return taskRunsFor(entryKey(paths), events);
+  } catch (error) {
+    if (action === "reformat" || !(error instanceof TaskApiError)) throw error;
+    notices.push(`Cannot ask pi-dent for the reformat task: ${error.reason}.`);
+    return false;
+  }
 }
 
 /**

@@ -1,51 +1,117 @@
 /**
- * A fake of pi-dent's extension task API on an event bus (pi-dent-agent
- * `specs/extension-task-api.md` sections 2 to 5; specs/web-fetch.md#reuse): it answers `probe` and
- * `find`, joins, queues and settles jobs as pi-dent does, calls `run` in a microtask, records the
- * progress and the settled value, and kills a job as `Task kill` does, stop grace included.
+ * A fake of pi-dent's extension task API v2 on an event bus (pi-dent-agent
+ * `specs/extension-task-api.md` sections 2 to 6; specs/web-fetch.md#reuse, specs/web-fetch.md#tests):
+ * it answers `probe`, `find`, `register` and `cancel`, joins, queues and settles jobs as pi-dent
+ * does, and runs each job's module in the test's thread, as its worker would: it loads `module`
+ * and calls its `run` with a clone of the job input and a fake controller whose `complete` runs
+ * through the test's model registry. It records progress, settlements and `onEnd` calls, applies
+ * the stop grace, and calls `onEnd` before a queued job's `run`.
  */
 
-import { CHANNEL, type TaskProgressUpdate, type TaskSettlement } from "../../lib/extension-task.ts";
-import type { Registry } from "../../lib/reformat.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 
-/** The stop grace of pi-dent-agent `specs/extension-task-api.md`, cancellation and stop grace. */
+import { CHANNEL } from "../../lib/extension-task.ts";
+import {
+  CompletionPlaces,
+  standaloneComplete,
+  type Complete,
+  type ProgressUpdate,
+  type Registry,
+} from "../../lib/reformat.ts";
+
+/** The stop grace (extension-task-api.md §4.7). */
 export const STOP_GRACE_MS = 1000;
+
+export interface Settlement {
+  readonly status: "completed" | "failed" | "cancelled";
+  readonly result: string;
+}
+
+/** What `onEnd` got (extension-task-api.md §4.8). */
+export interface EndCall extends Settlement {
+  readonly started: boolean;
+  readonly terminated: boolean;
+}
+
+/** A job module as the worker loads it. */
+export interface JobModule {
+  readonly run: (
+    input: unknown,
+    controller: {
+      signal: AbortSignal;
+      progress: (update: ProgressUpdate) => void;
+      complete: Complete;
+    },
+  ) => unknown;
+}
 
 export interface FakeJob {
   readonly taskId: string;
   readonly key: string;
   readonly label: string;
-  readonly progress: TaskProgressUpdate[];
-  readonly abort: AbortController;
-  /** Resolves with the value the job settled with, when it leaves the job table. */
-  readonly settled: Promise<TaskSettlement>;
-  /** `performance.now()` when the job left the job table; 0 while it is in it. */
+  readonly module: string;
+  /** The clone of the `register` request's input the job keeps. */
+  readonly input: unknown;
+  readonly progress: ProgressUpdate[];
+  /** Resolves with the value the job's rows settled with. */
+  readonly settled: Promise<Settlement>;
+  /** Resolves with what `onEnd` got once the job left the job table and what `onEnd` returned settled. */
+  readonly ended: Promise<EndCall>;
+  /** `performance.now()` when the rows settled; 0 before. */
   settledAt: number;
-  /** Whether `run` was called for it: a job cancelled while queued never runs. */
+  /** Whether `run` was called (the start report). */
   started: boolean;
   /** The stopping job it is queued behind; `undefined` when it started at once. */
-  queuedAfter: FakeJob | undefined;
+  readonly queuedAfter: FakeJob | undefined;
+  /** The cause text of its first cancel. */
+  cancelReason: string | undefined;
+  /** Settles when the module's `run` has settled; a terminated job's `run` goes on in this thread. */
+  readonly ran: Promise<unknown>;
 }
 
-export type BusMode = "answer" | "silent" | "refuse" | "warning" | "bad-probe";
+type Action = "probe" | "find" | "register" | "cancel";
 
-type Run = (controller: {
-  taskId: string;
-  signal: AbortSignal;
-  progress: (update: TaskProgressUpdate) => void;
-  modelRegistry: Registry;
-}) => Promise<TaskSettlement>;
+export interface BusOptions {
+  /** The model registry the fake controller's `complete` runs through. */
+  readonly registry: Registry;
+  /** `probe`'s `workers`; `"pending"` until `ready` is called. Default `true`. */
+  readonly workers?: boolean | "pending";
+  /** No request gets a `result`: pi-dent is absent. */
+  readonly silent?: boolean;
+  /** Answers that replace pi-dent's for an action: the request gets what the function returns. */
+  readonly answer?: Partial<Record<Action, (request: Record<string, unknown>) => unknown>>;
+  /** Modules by URL, loaded instead of importing the URL. */
+  readonly modules?: Readonly<Record<string, JobModule>>;
+}
 
-/** The value a job settles with (pi-dent-agent `specs/extension-task-api.md`, settlement). */
-function settlementOf(value: unknown): TaskSettlement {
-  const record =
-    typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
-  const status = record.status;
+interface Internal {
+  readonly job: FakeJob;
+  readonly abort: AbortController;
+  /** Ends a terminated job's `run`, which this thread cannot terminate. */
+  readonly reap: AbortController;
+  readonly onEnd: ((end: EndCall) => unknown) | undefined;
+  readonly settle: (value: Settlement) => void;
+  readonly end: (value: EndCall) => void;
+  readonly setRan: (ran: Promise<unknown>) => void;
+  workerStarted: boolean;
+  left: boolean;
+  outcome: Settlement | undefined;
+  grace: ReturnType<typeof setTimeout> | undefined;
+}
+
+const FILE_URL = /^file:/;
+
+/** The value a job settles with (extension-task-api.md §4.6). */
+function settlementOf(value: unknown): Settlement {
+  const get = (name: string): unknown =>
+    typeof value === "object" && value !== null ? Reflect.get(value, name) : undefined;
+  const status = get("status");
+  const result = get("result");
   if (
     (status === "completed" || status === "failed" || status === "cancelled") &&
-    typeof record.result === "string"
+    typeof result === "string"
   ) {
-    return { status, result: record.result };
+    return { status, result };
   }
   return {
     status: "failed",
@@ -53,59 +119,279 @@ function settlementOf(value: unknown): TaskSettlement {
   };
 }
 
-export function taskBus(registry: Registry, mode: BusMode = "answer") {
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function taskBus(options: BusOptions) {
   const requests: Record<string, unknown>[] = [];
   const jobs: FakeJob[] = [];
-  const runs = new Map<FakeJob, Run>();
-  const settling = new Map<FakeJob, (value: TaskSettlement) => void>();
-  const graces = new Map<FakeJob, ReturnType<typeof setTimeout>>();
+  const internals = new Map<FakeJob, Internal>();
+  /** `start tN` when a job's `run` is called, `end tN` when its `onEnd` is. */
+  const log: string[] = [];
+  const endErrors: unknown[] = [];
+  // pi-dent runs jobs and `onEnd` outside the emitting call's async context.
+  const detached = AsyncLocalStorage.snapshot();
+  const places = new CompletionPlaces();
+  let workers = options.workers ?? true;
+  let resolveReady: (value: boolean) => void = () => {};
+  const ready =
+    workers === "pending"
+      ? new Promise<boolean>((settle) => {
+          resolveReady = settle;
+        })
+      : Promise.resolve(workers);
   let called = 0;
 
-  /** The jobs of a key still in the job table, stopping and queued ones included (extension-task-api.md §5). */
-  const held = (key: string): FakeJob[] =>
-    jobs.filter((job) => job.key === key && job.settledAt === 0);
+  const of = (job: FakeJob): Internal => {
+    const internal = internals.get(job);
+    if (internal === undefined) throw new Error("not a job of this bus");
+    return internal;
+  };
+  /** The jobs of a key in the job table, stopping and queued ones included (§5). */
+  const live = (key: string): FakeJob[] => jobs.filter((job) => job.key === key && !of(job).left);
+  const isStopping = (job: FakeJob): boolean =>
+    job.cancelReason !== undefined || of(job).outcome !== undefined;
+  /** The job a `register` of `key` joins: the live one that is not stopping (§3.1). */
+  const joinable = (key: string): FakeJob | undefined => live(key).find((job) => !isStopping(job));
 
-  /** The job a request of `key` joins: the live one that is not stopping (extension-task-api.md §3.1). */
-  const joinable = (key: string): FakeJob | undefined =>
-    held(key).find((job) => !job.abort.signal.aborted);
-
-  /** The job leaves the job table, settling every row with `value` (extension-task-api.md §4.3, §4.4). */
-  const leave = (job: FakeJob, value: TaskSettlement): void => {
-    if (job.settledAt !== 0) return;
-    job.settledAt = performance.now();
-    const grace = graces.get(job);
-    if (grace !== undefined) clearTimeout(grace);
-    graces.delete(job);
-    settling.get(job)?.(value);
-    // A queued job's `run` is called in a microtask once the job it waits for left (extension-task-api.md §4).
-    for (const next of jobs) {
-      if (next.queuedAfter !== job || next.started || next.settledAt !== 0) continue;
-      queueMicrotask(() => start(next));
-    }
+  /** Settles the job's rows once (§4.6). */
+  const settleRows = (internal: Internal, value: Settlement): void => {
+    if (internal.job.settledAt !== 0) return;
+    internal.job.settledAt = performance.now();
+    clearTimeout(internal.grace);
+    internal.settle(value);
   };
 
-  /** Calls the job's `run`, once, and settles the job with its value (extension-task-api.md §4, §4.3). */
-  const start = (job: FakeJob): void => {
-    const run = runs.get(job);
-    if (run === undefined || job.started || job.settledAt !== 0) return;
-    job.started = true;
-    called += 1;
-    const controller = {
-      taskId: job.taskId,
-      signal: job.abort.signal,
-      progress: (update: TaskProgressUpdate) => job.progress.push(update),
-      modelRegistry: registry,
-    };
-    void Promise.resolve()
-      .then(() => run(controller))
-      .then(
-        (value) => leave(job, settlementOf(value)),
-        (error: unknown) =>
-          leave(job, {
+  /** The job leaves the job table: `onEnd`, then the start of a job queued behind it (§4, §4.8). */
+  const leave = (internal: Internal, terminated: boolean): void => {
+    if (internal.left) return;
+    internal.left = true;
+    const { job } = internal;
+    queueMicrotask(() =>
+      detached(() => {
+        void job.settled.then((value) => {
+          const end: EndCall = { ...value, started: job.started, terminated };
+          log.push(`end ${job.taskId}`);
+          let returned: unknown;
+          try {
+            returned = internal.onEnd?.(end);
+          } catch (error) {
+            endErrors.push(error);
+          }
+          for (const next of jobs) {
+            if (next.queuedAfter === job) queueMicrotask(() => detached(() => start(of(next))));
+          }
+          // pi-dent does not wait for what `onEnd` returns; `ended` does, so a test can.
+          void Promise.resolve(returned)
+            .catch((error: unknown) => endErrors.push(error))
+            .finally(() => internal.end(end));
+        });
+      }),
+    );
+  };
+
+  /** Starts the job's worker once: loads its module and calls `run` (§4.1, §4.2). */
+  const start = (internal: Internal): void => {
+    if (internal.workerStarted || internal.left) return;
+    internal.workerStarted = true;
+    const { job } = internal;
+    const given = options.modules?.[job.module];
+    const loaded =
+      given === undefined
+        ? (import(job.module) as Promise<Partial<JobModule>>)
+        : Promise.resolve(given);
+    const ran = loaded.then(
+      (module) => {
+        const run = module?.run;
+        if (typeof run !== "function") {
+          finish(internal, {
             status: "failed",
-            result: `Extension task failed: ${error instanceof Error ? error.message : String(error)}`,
-          }),
+            result: "Extension task could not start: the module exports no run function",
+          });
+          return undefined;
+        }
+        const signal = AbortSignal.any([internal.abort.signal, internal.reap.signal]);
+        const complete = standaloneComplete(options.registry, places, 0);
+        const controller = {
+          signal,
+          progress: (update: ProgressUpdate) => {
+            if (job.settledAt === 0) job.progress.push(structuredClone(update));
+          },
+          // pi-dent answers `aborted` once the job was cancelled or settled (§4.5).
+          complete: ((request, completion) => {
+            if (job.cancelReason !== undefined || internal.outcome !== undefined) {
+              return Promise.reject(new Error("aborted"));
+            }
+            return complete(request, {
+              signal: AbortSignal.any([completion.signal, signal]),
+              timeout: completion.timeout,
+            });
+          }) satisfies Complete,
+        };
+        job.started = true;
+        called += 1;
+        log.push(`start ${job.taskId}`);
+        return Promise.resolve()
+          .then(() => run(structuredClone(job.input), controller))
+          .then(
+            (value) => finish(internal, settlementOf(value)),
+            (error: unknown) =>
+              finish(internal, {
+                status: "failed",
+                result: `Extension task failed: ${messageOf(error)}`,
+              }),
+          );
+      },
+      (error: unknown) =>
+        finish(internal, {
+          status: "failed",
+          result: `Extension task could not start: ${messageOf(error)}`,
+        }),
+    );
+    internal.setRan(ran);
+  };
+
+  /** The outcome arrives: the rows settle and the worker is terminated, so the job leaves (§4.6). */
+  const finish = (internal: Internal, value: Settlement): void => {
+    if (internal.outcome !== undefined || internal.left) return;
+    internal.outcome = value;
+    settleRows(internal, value);
+    leave(internal, false);
+  };
+
+  /** Cancels a job (§4.7): before its start it leaves at once, else its signal aborts and the grace runs. */
+  const cancelJob = (internal: Internal, reason: string): void => {
+    const { job } = internal;
+    if (job.cancelReason !== undefined || internal.left) return;
+    job.cancelReason = reason;
+    if (!internal.workerStarted) {
+      internal.workerStarted = true;
+      internal.setRan(Promise.resolve(undefined));
+      queueMicrotask(() =>
+        settleRows(internal, {
+          status: "cancelled",
+          result: `Extension task cancelled before it started: ${reason}`,
+        }),
       );
+      leave(internal, false);
+      return;
+    }
+    const error = new Error(reason);
+    error.name = "AbortError";
+    internal.abort.abort(error);
+    internal.grace = setTimeout(() => {
+      if (internal.outcome !== undefined) return;
+      settleRows(internal, {
+        status: "cancelled",
+        result: `Extension task did not stop within ${STOP_GRACE_MS} ms of cancellation: ${reason}`,
+      });
+      internal.outcome = { status: "cancelled", result: reason };
+      leave(internal, true);
+    }, STOP_GRACE_MS);
+  };
+
+  const answerFind = (key: string) => {
+    const held = live(key);
+    const open = joinable(key);
+    const stopping = held.length > 0 && open === undefined;
+    const subject = open ?? (stopping ? held[0] : undefined);
+    return {
+      ok: true,
+      live: held.length > 0,
+      stopping,
+      ...(subject?.input === undefined ? {} : { input: structuredClone(subject.input) }),
+      ...(subject === undefined || subject.settledAt !== 0 ? {} : { taskId: subject.taskId }),
+    };
+  };
+
+  const answerRegister = (request: Record<string, unknown>) => {
+    const key = request.key;
+    const module = request.module;
+    if (typeof key !== "string" || key === "") {
+      return { ok: false, error: "key must be a non-empty string" };
+    }
+    if (typeof module !== "string" || !FILE_URL.test(module)) {
+      return { ok: false, error: "module must be a file: URL" };
+    }
+    let input: unknown;
+    try {
+      input = structuredClone(request.input);
+    } catch {
+      return { ok: false, error: "input must be a value that structured clone accepts" };
+    }
+    if (
+      request.output !== undefined &&
+      request.output !== "progress" &&
+      request.output !== "discard"
+    ) {
+      return { ok: false, error: 'output must be "progress" or "discard"' };
+    }
+    const onEnd = request.onEnd;
+    if (onEnd !== undefined && typeof onEnd !== "function") {
+      return { ok: false, error: "onEnd must be a function" };
+    }
+    if (workers === "pending") return { ok: false, error: "job workers are not checked yet" };
+    if (workers === false) return { ok: false, error: "job workers are not available" };
+    const open = joinable(key);
+    if (open !== undefined) return { ok: true, taskId: open.taskId, joined: true };
+    const queuedAfter = live(key).find(isStopping);
+    let settle: (value: Settlement) => void = () => {};
+    let end: (value: EndCall) => void = () => {};
+    let setRan: (ran: Promise<unknown>) => void = () => {};
+    const job: FakeJob = {
+      taskId: `t${jobs.length + 1}`,
+      key,
+      label: String(request.label),
+      module,
+      input,
+      progress: [],
+      settled: new Promise((resolve) => {
+        settle = resolve;
+      }),
+      ended: new Promise((resolve) => {
+        end = resolve;
+      }),
+      settledAt: 0,
+      started: false,
+      queuedAfter,
+      cancelReason: undefined,
+      ran: new Promise((resolve) => {
+        setRan = (ran) => resolve(ran);
+      }),
+    };
+    const internal: Internal = {
+      job,
+      abort: new AbortController(),
+      reap: new AbortController(),
+      onEnd:
+        typeof onEnd === "function"
+          ? (value) => Reflect.apply(onEnd, undefined, [value])
+          : undefined,
+      settle,
+      end,
+      setRan,
+      workerStarted: false,
+      left: false,
+      outcome: undefined,
+      grace: undefined,
+    };
+    jobs.push(job);
+    internals.set(job, internal);
+    if (queuedAfter === undefined) queueMicrotask(() => detached(() => start(internal)));
+    return { ok: true, taskId: job.taskId, joined: false };
+  };
+
+  const answerCancel = (request: Record<string, unknown>) => {
+    const key = request.key;
+    if (typeof key !== "string" || key === "") {
+      return { ok: false, error: "key must be a non-empty string" };
+    }
+    const reason =
+      typeof request.reason === "string" ? request.reason : "cancelled by its extension";
+    const named = live(key);
+    for (const job of named) cancelJob(of(job), reason);
+    return { ok: true, cancelled: named.length > 0 };
   };
 
   const bus = {
@@ -113,88 +399,62 @@ export function taskBus(registry: Registry, mode: BusMode = "answer") {
       if (channel !== CHANNEL || typeof data !== "object" || data === null) return;
       const request = data as Record<string, unknown>;
       requests.push({ ...request });
-      if (mode === "silent") return;
-      if (request.action === "probe") {
-        request.result = mode === "bad-probe" ? { ok: true, api: 2 } : { ok: true, api: 1 };
+      if (options.silent === true) return;
+      const action = request.action;
+      if (action !== "probe" && action !== "find" && action !== "register" && action !== "cancel") {
         return;
       }
-      const key = String(request.key);
-      if (request.action === "find") {
-        request.result = { ok: true, live: held(key).length > 0 };
+      const override = options.answer?.[action];
+      if (override !== undefined) {
+        request.result = override(request);
         return;
       }
-      if (request.action !== "register") return;
-      if (mode === "refuse") {
-        request.result = { ok: false, error: "task registry is not live: the session has ended" };
-        return;
-      }
-      const warning =
-        mode === "warning" ? { warning: "toolCallId names no tool execution of the session" } : {};
-      const joined = joinable(key);
-      if (joined !== undefined) {
-        request.result = { ok: true, taskId: joined.taskId, joined: true, ...warning };
-        return;
-      }
-      const stopping = held(key).find((job) => job.abort.signal.aborted);
-      let settle: (value: TaskSettlement) => void = () => {};
-      const job: FakeJob = {
-        taskId: `t${jobs.length + 1}`,
-        key,
-        label: String(request.label),
-        progress: [],
-        abort: new AbortController(),
-        settled: new Promise((resolve) => {
-          settle = resolve;
-        }),
-        settledAt: 0,
-        started: false,
-        // A job whose key equals that of a stopping live job is queued (extension-task-api.md §4).
-        queuedAfter: stopping,
-      };
-      jobs.push(job);
-      settling.set(job, settle);
-      const run = request.run;
-      if (typeof run === "function") runs.set(job, run as Run);
-      if (stopping === undefined) queueMicrotask(() => start(job));
-      request.result = { ok: true, taskId: job.taskId, joined: false, ...warning };
+      if (action === "probe") request.result = { ok: true, api: 2, workers, ready };
+      else if (action === "find") request.result = answerFind(String(request.key));
+      else if (action === "register") request.result = answerRegister(request);
+      else request.result = answerCancel(request);
     },
   };
+
   return {
     bus,
     requests,
     jobs,
+    log,
+    endErrors,
     /** How many jobs had their `run` called. */
     runs: () => called,
-    /**
-     * Cancels a job as `Task kill` does (extension-task-api.md §4.4): a job whose `run` was not called leaves the job table
-     * at once, else its signal aborts and its stop grace is armed.
-     */
-    kill(job: FakeJob): number {
-      const error = new Error("killed with Task kill");
-      error.name = "AbortError";
-      if (job.settledAt === 0 && !job.started) {
-        leave(job, {
-          status: "cancelled",
-          result: `Extension task cancelled before it started: ${error.message}`,
-        });
-        return performance.now();
-      }
-      job.abort.abort(error);
-      if (job.settledAt === 0 && !graces.has(job)) {
-        graces.set(
-          job,
-          setTimeout(
-            () =>
-              leave(job, {
-                status: "cancelled",
-                result: `Extension task did not stop within ${STOP_GRACE_MS} ms of cancellation: ${error.message}`,
-              }),
-            STOP_GRACE_MS,
-          ),
-        );
-      }
+    actions: () => requests.map((request) => request.action),
+    /** Finishes a pending worker check. */
+    ready(value: boolean): void {
+      workers = value;
+      resolveReady(value);
+    },
+    /** Cancels a job as `Task kill` does (§4.7). */
+    kill(job: FakeJob, reason = "killed with Task kill"): number {
+      cancelJob(of(job), reason);
       return performance.now();
     },
-    actions: () => requests.map((request) => request.action),
+    /**
+     * Ends a job as the stop grace does for a worker that never sees its abort (§4.7): its rows
+     * settle `cancelled`, it leaves terminated, and its `run`, which this thread cannot stop, sees
+     * no abort until `reap`.
+     */
+    terminate(job: FakeJob, reason = "killed with Task kill"): void {
+      const internal = of(job);
+      if (internal.outcome !== undefined || internal.left) return;
+      job.cancelReason ??= reason;
+      internal.outcome = { status: "cancelled", result: reason };
+      settleRows(internal, {
+        status: "cancelled",
+        result: `Extension task did not stop within ${STOP_GRACE_MS} ms of cancellation: ${reason}`,
+      });
+      leave(internal, true);
+    },
+    /** Aborts a terminated job's `run` and waits for it to settle. */
+    async reap(job: FakeJob): Promise<void> {
+      of(job).reap.abort(new Error("reaped"));
+      await job.ran;
+    },
   };
 }

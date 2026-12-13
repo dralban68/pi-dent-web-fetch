@@ -99,7 +99,14 @@ async function entry(t: TestContext, count: number): Promise<Entry> {
       budget: 60_000,
       sourceSha256: sha256(extracted),
       pid: 4242,
-      limits: { chunk: 5000, heartbeat: 60_000, stop: 700, lockRefresh: 1000, lockLease: 10_000 },
+      limits: {
+        chunk: 5000,
+        heartbeat: 60_000,
+        stop: 700,
+        orphan: 90_000,
+        lockRefresh: 1000,
+        lockLease: 10_000,
+      },
       ...overrides,
     }),
   };
@@ -295,14 +302,19 @@ test("start check: a running state of another pid updated within orphan settles 
 });
 
 test("start check: a running state of the input's pid, or one older than orphan, is taken over", async (t) => {
-  for (const [pid, ago] of [
-    [4242, 1000],
-    [4343, 91_000],
+  // Updated a second ago: recent for the default `orphan`, orphaned for one of 500 ms.
+  for (const [pid, orphan] of [
+    [4242, 90_000],
+    [4343, 500],
   ] as const) {
     const e = await entry(t, 1);
-    await setReformat(e, running(sha256(extraction(1)), pid, ago));
-    const outcome = await run(e.input(), controller(emphasis).controller);
-    assert.equal(outcome.status, "completed", `pid ${pid}, ${ago} ms ago`);
+    await setReformat(e, running(sha256(extraction(1)), pid, 1000));
+    const input = e.input();
+    const outcome = await run(
+      { ...input, limits: { ...input.limits, orphan } },
+      controller(emphasis).controller,
+    );
+    assert.equal(outcome.status, "completed", `pid ${pid}, orphan ${orphan} ms`);
     assert.equal((await e.meta()).reformat?.state, "done");
   }
 });

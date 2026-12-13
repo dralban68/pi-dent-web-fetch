@@ -1,14 +1,16 @@
-/** Reformat task tests (specs/web-fetch.md#tests): the task, standalone and through pi-dent's extension task API. */
+/** Reformat task tests (specs/web-fetch.md#tests): the task, standalone and through pi-dent's extension task API v2. */
 
 import assert from "node:assert/strict";
-import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import type { WebConfig } from "../lib/config.ts";
 import { sha256 } from "../lib/cache.ts";
-import { CHANNEL, EXTENSION, type TaskSettlement } from "../lib/extension-task.ts";
+import { CHANNEL, EXTENSION } from "../lib/extension-task.ts";
+import { REPLACED_CAUSE } from "../lib/reformat-job.ts";
 import { createReformatInstance, type ReformatInstance } from "../lib/reformat-task.ts";
 import {
   call,
@@ -21,7 +23,13 @@ import {
   type StubModel,
   type StubReply,
 } from "./helpers.ts";
-import { taskBus, type BusMode, type FakeJob } from "./helpers/task-bus.ts";
+import {
+  taskBus,
+  type BusOptions,
+  type FakeJob,
+  type JobModule,
+  type Settlement,
+} from "./helpers/task-bus.ts";
 
 const CONFIG: WebConfig = { reformatModel: "stub/fast", diagnostics: [] };
 /** A chunk budget of 80 characters: each block of `body` is a chunk of its own. */
@@ -85,32 +93,54 @@ async function flushUntil(check: () => boolean, turns = 1000): Promise<void> {
 /** One event loop turn, under a faked clock. */
 const turn = (): Promise<void> => new Promise((next) => setImmediate(next));
 
-/** A job of the entry's key, its `run` held open by the test. */
-interface HeldJob extends FakeJob {
-  /** Settles the job, so it leaves the job table and a queued job of the key starts. */
-  readonly release: (value: TaskSettlement) => void;
+/** The job module of the extension: what the `register` request names. */
+const JOB_MODULE = new URL("../lib/reformat-job.ts", import.meta.url).href;
+/** A job module of the test whose `run` settles only when the test releases it. */
+const HELD = "file:///fake/held-job.ts";
+
+/** Job modules for the fake bus: `HELD`, and the release of each held job. */
+function heldModules() {
+  const releases = new Map<string, (value: Settlement) => void>();
+  const jobIdOf = (input: unknown): string => String((input as { jobId: string }).jobId);
+  const held: JobModule = {
+    run: (input) => new Promise<Settlement>((settle) => releases.set(jobIdOf(input), settle)),
+  };
+  return {
+    modules: { [HELD]: held },
+    /** Settles the job, so it leaves the job table and a queued job of the key starts. */
+    release: (job: FakeJob, value: Settlement) => releases.get(jobIdOf(job.input))?.(value),
+  };
 }
 
 /**
  * A job of this entry's key that only settles when the test lets it: it starts at once, so a
  * `register` of the key while it is stopping is queued behind it.
  */
-function heldJob(fake: ReturnType<typeof taskBus>, key: string): HeldJob {
-  let release: (value: TaskSettlement) => void = () => {};
+function heldJob(fake: ReturnType<typeof taskBus>, key: string, sourceSha256 = "held"): FakeJob {
   fake.bus.emit(CHANNEL, {
     action: "register",
     extension: EXTENSION,
     label: "Reformat (stub/fast)",
     key,
-    run: () =>
-      new Promise<TaskSettlement>((settle) => {
-        release = settle;
-      }),
+    module: HELD,
+    input: { jobId: randomUUID(), model: "stub/fast", sourceSha256, budget: 900_000 },
   });
   const job = fake.jobs.at(-1);
   if (job === undefined) throw new Error("the fake bus registered no job");
-  return Object.assign(job, { release: (value: TaskSettlement) => release(value) });
+  return job;
 }
+
+/** The fake pi-dent of a test, its jobs' completions through the test's model registry. */
+const busFor = (
+  s: { readonly stub: { readonly registry: BusOptions["registry"] } },
+  options: Omit<BusOptions, "registry"> = {},
+) => taskBus({ registry: s.stub.registry, ...options });
+
+const exists = (path: string): Promise<boolean> =>
+  access(path).then(
+    () => true,
+    () => false,
+  );
 
 async function setup(
   t: TestContext,
@@ -192,7 +222,7 @@ test("standalone: with no events the task runs with the call's registry and ends
 // specs/web-fetch.md#reuse: no `result` from `probe` means standalone.
 test("standalone: a bus that leaves probe unanswered runs the task in this process", async (t) => {
   const s = await setup(t, 2);
-  const fake = taskBus(s.stub.registry, "silent");
+  const fake = busFor(s, { silent: true });
   const result = await s.go({}, { events: fake.bus });
   assert.equal(result.details.task?.taskId, null);
   await s.instance.idle();
@@ -239,7 +269,7 @@ test("progress: the controller gets the counts at the start and a line per settl
   const s = await setup(t, 2, (prompt) =>
     chunkOf(prompt) === 1 ? { text: "other words" } : emphasis(prompt),
   );
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   await s.go({}, { events: fake.bus });
   const job = fake.jobs[0];
   assert.ok(job !== undefined);
@@ -327,7 +357,7 @@ test("budget: a model slower than the budget leaves interrupted with its line; a
 test("budget: a budget above 2147484 s does not end the task before its time", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const s = await setup(t, 1, () => ({ hang: true }));
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   const started = await s.go({ timeout: 2_147_485 }, { events: fake.bus });
   assert.deepEqual(started.details.task, { taskId: "t1", joined: false });
   const job = fake.jobs[0];
@@ -387,7 +417,7 @@ test("failures: a failing chunk write with a failing last write adds its line an
 test("failures: a failing chunk-file write leaves interrupted with the failed line and the unreadable-file line", async (t) => {
   const s = await setup(t, 2);
   await mkdir(join(s.dir, "reformat", "0.json", "blocker"), { recursive: true });
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   await s.go({}, { events: fake.bus });
   const settled = await fake.jobs[0]?.settled;
   assert.equal(settled?.status, "failed");
@@ -414,7 +444,7 @@ test("chunk files: a valid set settles completed with no completion; one of anot
     JSON.stringify({ ...file, chunkSha256: sha256("another chunk") }),
   );
   // An entry of another model's task: the files of stub/fast stay valid for stub/fast.
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   const meta = await s.meta();
   meta.reformat.parts[1].result = "model error";
   meta.reformat.kept = { "model error": 1 };
@@ -425,7 +455,7 @@ test("chunk files: a valid set settles completed with no completion; one of anot
   await fake.jobs[0]?.settled;
   assert.deepEqual(s.stub.prompts.slice(sent), [block(1)]);
   const before = s.stub.prompts.length;
-  const again = taskBus(s.stub.registry);
+  const again = busFor(s);
   const meta2 = await s.meta();
   meta2.reformat.state = "interrupted";
   await writeFile(join(s.dir, "meta.json"), JSON.stringify(meta2));
@@ -463,7 +493,7 @@ test("contentModel: a second model's task shows the first model's output until i
 test("refetch: an unchanged extraction keeps the task; a changed one leaves reformat null, no chunk file, and the replaced line", async (t) => {
   const gates = gated();
   const s = await setup(t, 2, gates.reply);
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   await s.go({}, { events: fake.bus });
   gates.open(0);
   await until(() => s.hasChunkFile(0));
@@ -508,11 +538,12 @@ test("refetch: standalone, a running task for the previous extraction is stopped
   );
 });
 
-// specs/web-fetch.md#reuse: a stopped job leaves pi-dent's job table before the new one registers.
-test("refetch: through pi-dent, the previous job is stopped and a new one started after it left", async (t) => {
+// specs/web-fetch.md#reuse, case 3: `cancel` with the replaced cause text, then a `register` that
+// pi-dent queues until the stopped job has left its job table.
+test("refetch: through pi-dent, the previous job is cancelled and a new one queued behind it", async (t) => {
   let hang = true;
   const s = await setup(t, 2, (prompt) => (hang ? { hang: true } : emphasis(prompt)));
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   const started = await s.go({}, { events: fake.bus });
   assert.deepEqual(started.details.task, { taskId: "t1", joined: false });
   await until(async () => (await s.meta()).reformat?.state === "running");
@@ -526,26 +557,34 @@ test("refetch: through pi-dent, the previous job is stopped and a new one starte
       "Reformat task for the previous extraction stopped; a new task started.",
     ),
   );
+  assert.deepEqual(fake.actions().slice(-4), ["probe", "find", "cancel", "register"]);
+  const cancel = fake.requests.find((request) => request.action === "cancel");
+  assert.deepEqual(cancel, {
+    action: "cancel",
+    extension: EXTENSION,
+    key: s.dir,
+    reason: REPLACED_CAUSE,
+  });
   const [stopped, next] = fake.jobs;
   assert.ok(stopped !== undefined && next !== undefined);
+  assert.equal(next.queuedAfter, stopped);
   // specs/web-fetch.md#reformat-progress: a task the call stopped settles as for a replaced entry.
   assert.deepEqual(await stopped.settled, {
     status: "cancelled",
     result: `Reformat of ${s.url} stopped: the entry was replaced by a newer fetch.`,
   });
-  // The new job starts at once: the stopping one had left the job table before it registered.
-  assert.equal(next.queuedAfter, undefined);
   assert.equal((await next.settled).status, "completed");
   const meta = await s.meta();
   assert.equal(meta.reformat.state, "done");
   assert.equal(meta.reformat.sourceSha256, meta.extractedSha256);
 });
 
-// specs/web-fetch.md#reuse: a task pi-dent has queued has no `run` yet, so the call waits for its job
-// to leave the job table, and it is never joined.
-test("refetch: a queued job for the previous extraction is stopped and never joined", async (t) => {
+// specs/web-fetch.md#reuse: a queued job for the previous extraction is cancelled before its start,
+// never joined, and the new job is queued behind the stopping one.
+test("refetch: a queued job for the previous extraction is cancelled and never joined", async (t) => {
   const s = await setup(t, 2);
-  const fake = taskBus(s.stub.registry);
+  const h = heldModules();
+  const fake = busFor(s, { modules: h.modules });
   const first = heldJob(fake, s.dir);
   await turn();
   fake.kill(first);
@@ -556,14 +595,10 @@ test("refetch: a queued job for the previous extraction is stopped and never joi
   assert.ok(doomed !== undefined);
   assert.equal(doomed.queuedAfter, first);
   assert.equal(doomed.started, false, "t2 waits for t1 to leave the job table");
-  // The page changes; a call for the new extraction must neither join t2 nor claim its task.
+  // The page changes: `find` gives t2's input, of the previous extraction, so the call cancels the
+  // key's jobs and registers a job queued behind t1, the one still stopping.
   s.server.route("/doc", text(reformatted(3)));
-  const next = s.go({ refresh: true }, { events: fake.bus });
-  // The call has stopped the queued job and now asks `find` until its job left: t1 may leave, so t2
-  // starts, sees the stop and settles as a replaced entry.
-  await until(async () => fake.actions().filter((action) => action === "find").length >= 2);
-  first.release({ status: "cancelled", result: "stopped" });
-  const second = await next;
+  const second = await s.go({ refresh: true }, { events: fake.bus });
   assert.deepEqual(second.details.task, { taskId: "t3", joined: false });
   assert.ok(
     second.details.notices.includes(
@@ -571,14 +606,15 @@ test("refetch: a queued job for the previous extraction is stopped and never joi
     ),
     second.details.notices.join(" / "),
   );
-  assert.equal(doomed.started, true);
   assert.deepEqual(await doomed.settled, {
     status: "cancelled",
-    result: `Reformat of ${s.url} stopped: the entry was replaced by a newer fetch.`,
+    result: `Extension task cancelled before it started: ${REPLACED_CAUSE}`,
   });
+  assert.equal(doomed.started, false);
   const fresh = fake.jobs[2];
   assert.ok(fresh !== undefined);
-  assert.equal(fresh.queuedAfter, undefined);
+  assert.equal(fresh.queuedAfter, first);
+  h.release(first, { status: "cancelled", result: "stopped" });
   assert.equal((await fresh.settled).status, "completed");
   const meta = await s.meta();
   assert.equal(meta.reformat.state, "done");
@@ -619,29 +655,67 @@ test("refetch: two callers that stopped the old task start one new task, the oth
 test("start: a registered task returns at once with its ID and settles completed with its first line", async (t) => {
   const gates = gated();
   const s = await setup(t, 2, gates.reply);
-  const fake = taskBus(s.stub.registry);
-  const result = await s.go({}, { events: fake.bus, toolCallId: "tc-7" });
+  const fake = busFor(s);
+  const extracted = (await s.meta()).extractedSha256;
+  const result = await s.go(
+    {},
+    { events: fake.bus, toolCallId: "tc-7", limits: { chunk: 4000.2, lockLease: 8000 } },
+  );
   assert.equal(line(result, "Reformat: "), "Reformat: stub/fast: task t1 started");
   assert.deepEqual(result.details.task, { taskId: "t1", joined: false });
   const register = fake.requests.find((request) => request.action === "register");
-  assert.equal(register?.extension, "pi-dent-web-fetch");
-  assert.equal(register?.label, `Reformat ${s.url} (stub/fast)`);
-  assert.equal(register?.key, s.dir);
-  assert.equal(register?.toolCallId, "tc-7");
+  assert.ok(register !== undefined);
+  const { onEnd, input, ...fields } = register;
+  assert.deepEqual(fields, {
+    action: "register",
+    extension: "pi-dent-web-fetch",
+    label: `Reformat ${s.url} (stub/fast)`,
+    key: s.dir,
+    toolCallId: "tc-7",
+    module: JOB_MODULE,
+    output: "progress",
+  });
+  assert.equal(typeof onEnd, "function");
+  const { jobId, ...rest } = input as { jobId: string };
+  assert.match(jobId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.deepEqual(rest, {
+    entry: s.dir,
+    canonicalUrl: s.url,
+    model: "stub/fast",
+    provider: "stub",
+    id: "fast",
+    maxTokens: 40,
+    reasoning: null,
+    budget: 900_000,
+    sourceSha256: extracted,
+    pid: process.pid,
+    limits: {
+      chunk: 4001,
+      heartbeat: 30_000,
+      stop: 700,
+      orphan: 90_000,
+      lockRefresh: 1000,
+      lockLease: 8000,
+    },
+  });
+  // The call returned before any chunk settled.
+  assert.equal(await s.hasChunkFile(0), false);
   gates.open(0);
   gates.open(1);
   const settled = await fake.jobs[0]?.settled;
-  assert.deepEqual(settled, {
-    status: "completed",
-    result: `Reformat of ${s.url} finished: stub/fast: 2 of 2 chunks reformatted. Read ${join(s.dir, "content.md")}.`,
-  });
-  assert.equal((await s.meta()).reformat.report, settled?.result);
+  const first = `Reformat of ${s.url} finished: stub/fast: 2 of 2 chunks reformatted. Read ${join(s.dir, "content.md")}.`;
+  assert.deepEqual(settled, { status: "completed", result: first });
+  const meta = await s.meta();
+  assert.equal(meta.reformat.state, "done");
+  assert.equal(meta.reformat.pid, process.pid);
+  assert.equal(meta.reformat.report, first);
+  assert.equal(await s.content(), `${[0, 1].map((i) => `_${block(i)}_`).join("\n\n")}\n`);
 });
 
 // specs/web-fetch.md#reuse: joining a live job.
 test("join: two calls at once give one run, the same task ID and joined", async (t) => {
   const s = await setup(t, 3);
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   const [a, b] = await Promise.all([
     s.go({}, { events: fake.bus }),
     s.go({}, { events: fake.bus }),
@@ -662,7 +736,7 @@ test("join: two calls at once give one run, the same task ID and joined", async 
 test("join: a second instance and a call with another model and budget join the job with both notices", async (t) => {
   const gates = gated();
   const s = await setup(t, 3, gates.reply);
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   const first = await s.go({}, { events: fake.bus });
   assert.deepEqual(first.details.task, { taskId: "t1", joined: false });
   const same = await s.go({}, { events: fake.bus, instance: createReformatInstance() });
@@ -705,7 +779,7 @@ test("progress: a timed-out chunk is in the controller's counts and its line", a
   const s = await setup(t, 2, (prompt) =>
     chunkOf(prompt) === 1 ? { hang: true } : emphasis(prompt),
   );
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   await s.go({}, { events: fake.bus, limits: { chunk: 200 } });
   const job = fake.jobs[0];
   assert.ok(job !== undefined);
@@ -721,44 +795,12 @@ test("progress: a timed-out chunk is in the controller's counts and its line", a
   assert.deepEqual((await s.meta()).reformat.kept, { "timed out": 1 });
 });
 
-// specs/web-fetch.md#reuse, pi-dent-agent extension-task-api.md §4.4: a job cancelled
-// while queued starts no task, so its record must not be joined by a later call.
-test("kill: a queued job cancelled before its run leaves no record, and a later call starts its own task", async (t) => {
-  const s = await setup(t, 2);
-  const fake = taskBus(s.stub.registry);
-  const first = heldJob(fake, s.dir);
-  await turn();
-  fake.kill(first);
-  const queuedCall = await s.go({}, { events: fake.bus });
-  assert.deepEqual(queuedCall.details.task, { taskId: "t2", joined: false });
-  const queued = fake.jobs[1];
-  assert.ok(queued !== undefined);
-  assert.equal(queued.queuedAfter, first);
-  assert.equal(queued.started, false);
-  assert.equal(fake.runs(), 1);
-  // pi-dent cancels the queued job before calling its `run`: it leaves the job table at once.
-  fake.kill(queued);
-  assert.deepEqual(await queued.settled, {
-    status: "cancelled",
-    result: "Extension task cancelled before it started: killed with Task kill",
-  });
-  first.release({ status: "cancelled", result: "stopped" });
-  await first.settled;
-  const again = await s.go();
-  assert.deepEqual(again.details.task, { taskId: null, joined: false });
-  assert.equal(
-    again.details.notices.some((notice) => notice.startsWith("Joined task")),
-    false,
-  );
-  await s.instance.idle();
-  assert.equal((await s.meta()).reformat.state, "done");
-});
-
 // specs/web-fetch.md#reuse, pi-dent-agent extension-task-api.md §3.1: a register whose key
 // names only a stopping job is queued behind it.
 test("kill: a call while the entry's job is stopping registers a queued job that runs after it leaves", async (t) => {
   const s = await setup(t, 2);
-  const fake = taskBus(s.stub.registry);
+  const h = heldModules();
+  const fake = busFor(s, { modules: h.modules });
   const first = heldJob(fake, s.dir);
   await turn();
   fake.kill(first);
@@ -769,7 +811,7 @@ test("kill: a call while the entry's job is stopping registers a queued job that
   assert.equal(queued.queuedAfter, first);
   assert.equal(queued.started, false);
   assert.equal(fake.runs(), 1);
-  first.release({ status: "cancelled", result: "stopped" });
+  h.release(first, { status: "cancelled", result: "stopped" });
   assert.equal((await queued.settled).status, "completed");
   assert.equal((await s.meta()).reformat.state, "done");
 });
@@ -778,7 +820,7 @@ test("kill: a call while the entry's job is stopping registers a queued job that
 test("kill: an aborted signal stops the completions, leaves interrupted within 1000 ms and settles cancelled; a second call resumes", async (t) => {
   let hang = true;
   const s = await setup(t, 2, (prompt) => (hang ? { hang: true } : emphasis(prompt)));
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   await s.go({}, { events: fake.bus });
   await until(async () => (await s.meta()).reformat?.state === "running");
   const job = fake.jobs[0];
@@ -799,16 +841,26 @@ test("kill: an aborted signal stops the completions, leaves interrupted within 1
 });
 
 // specs/web-fetch.md#reuse: a refused `register`, an unexpected `probe` and a `register` warning.
-for (const [mode, check] of [
+for (const [name, answer, check] of [
   [
-    "refuse",
+    "a refused register",
+    { register: () => ({ ok: false, error: "task registry is not live: the session has ended" }) },
     "WebFetch: cannot register the reformat task: task registry is not live: the session has ended",
   ],
-  ["bad-probe", "WebFetch: cannot register the reformat task: unexpected probe answer"],
+  [
+    "a probe of another api",
+    { probe: () => ({ ok: true, api: 1 }) },
+    "WebFetch: cannot register the reformat task: unexpected probe answer",
+  ],
+  [
+    "a probe without ready",
+    { probe: () => ({ ok: true, api: 2, workers: true }) },
+    "WebFetch: cannot register the reformat task: unexpected probe answer",
+  ],
 ] as const) {
-  test(`register: ${mode} is the tool error, with no completion and no reformat written`, async (t) => {
+  test(`register: ${name} is the tool error, with no completion and no reformat written`, async (t) => {
     const s = await setup(t, 1);
-    const fake = taskBus(s.stub.registry, mode satisfies BusMode);
+    const fake = busFor(s, { answer });
     await assert.rejects(s.go({}, { events: fake.bus }), { message: check });
     assert.equal(s.stub.prompts.length, 0);
     assert.equal((await s.meta()).reformat, null);
@@ -817,14 +869,22 @@ for (const [mode, check] of [
 
 test("register: a warning adds its notice", async (t) => {
   const s = await setup(t, 1);
-  const fake = taskBus(s.stub.registry, "warning");
+  const fake = busFor(s, {
+    answer: {
+      register: () => ({
+        ok: true,
+        taskId: "t9",
+        joined: false,
+        warning: "toolCallId names no tool execution of the session",
+      }),
+    },
+  });
   const result = await s.go({}, { events: fake.bus });
   assert.ok(
     result.details.notices.includes(
       "Reformat task registered with a warning: toolCallId names no tool execution of the session",
     ),
   );
-  await fake.jobs[0]?.settled;
 });
 
 // specs/web-fetch.md#reuse: case 1, and `fetch` emits nothing.
@@ -832,11 +892,11 @@ test("reuse: a done entry of the same model emits no register; action fetch emit
   const s = await setup(t, 1);
   await s.go();
   await s.instance.idle();
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   const again = await s.go({}, { events: fake.bus });
   assert.equal(again.details.task, null);
   assert.deepEqual(fake.actions(), ["probe"]);
-  const quiet = taskBus(s.stub.registry);
+  const quiet = busFor(s);
   await s.go({ action: "fetch" }, { events: quiet.bus });
   assert.deepEqual(quiet.actions(), []);
 });
@@ -849,12 +909,12 @@ test("model: completions use the controller's registry; a missing model and a th
     if (attempt === 0 && chunkOf(prompt) === 1) return { throws: true };
     return emphasis(prompt);
   }, MODELS);
-  const fake = taskBus(controller.registry);
+  const fake = taskBus({ registry: controller.registry });
   await s.go({}, { events: fake.bus });
   await fake.jobs[0]?.settled;
   assert.equal(s.stub.finds.length, 0);
   assert.deepEqual((await s.meta()).reformat.kept, { "model error": 1 });
-  const missing = taskBus(stubRegistry(emphasis, []).registry);
+  const missing = taskBus({ registry: stubRegistry(emphasis, []).registry });
   const meta = await s.meta();
   meta.reformat.state = "interrupted";
   await writeFile(join(s.dir, "meta.json"), JSON.stringify(meta));
@@ -863,7 +923,7 @@ test("model: completions use the controller's registry; a missing model and a th
   await missing.jobs[0]?.settled;
   assert.deepEqual((await s.meta()).reformat.kept, { "model error": 1 });
   const sent = controller.prompts.length;
-  const retry = taskBus(controller.registry);
+  const retry = taskBus({ registry: controller.registry });
   await s.go({}, { events: retry.bus });
   await retry.jobs[0]?.settled;
   assert.deepEqual(controller.prompts.slice(sent), [block(1)]);
@@ -905,7 +965,7 @@ test("a model that never answers: every chunk timed out at the chunk limit", asy
 test("other processes: a recent running state gives the notice and no register; an orphaned one is resumed", async (t) => {
   const s = await setup(t, 1);
   const meta = await s.meta();
-  // Updated a second ago: recent for `orphan`.
+  // Updated a second ago: recent for the default `orphan`, orphaned for one of 500 ms.
   const now = new Date(Date.now() - 1000).toISOString();
   meta.reformat = {
     model: "stub/fast",
@@ -923,7 +983,7 @@ test("other processes: a recent running state gives the notice and no register; 
     parts: [{ result: "pending", length: block(0).length }],
   };
   await writeFile(join(s.dir, "meta.json"), JSON.stringify(meta));
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   const busy = await s.go({}, { events: fake.bus });
   assert.ok(
     busy.details.notices.includes(
@@ -931,11 +991,8 @@ test("other processes: a recent running state gives the notice and no register; 
     ),
   );
   assert.deepEqual(fake.actions(), ["probe", "find"]);
-  // Updated more than `orphan` (90 s) ago: the call and the task's start check both resume it.
-  const old = new Date(Date.now() - 91_000).toISOString();
-  meta.reformat = { ...meta.reformat, startedAt: old, progressAt: old, updatedAt: old };
-  await writeFile(join(s.dir, "meta.json"), JSON.stringify(meta));
-  const resumed = await s.go({}, { events: fake.bus });
+  // The call and the task's start check both judge by the seam's `orphan`.
+  const resumed = await s.go({}, { events: fake.bus, limits: { orphan: 500 } });
   assert.deepEqual(resumed.details.task, { taskId: "t1", joined: false });
   await fake.jobs[0]?.settled;
   assert.equal((await s.meta()).reformat.state, "done");
@@ -996,7 +1053,7 @@ test("legacy: a reformat object without state reads as done and is reused with n
   const meta = await s.meta();
   delete meta.reformat.state;
   await writeFile(join(s.dir, "meta.json"), JSON.stringify(meta));
-  const fake = taskBus(s.stub.registry);
+  const fake = busFor(s);
   const again = await s.go({}, { events: fake.bus });
   assert.equal(again.details.task, null);
   assert.deepEqual(fake.actions(), ["probe"]);
@@ -1027,4 +1084,207 @@ test("legacy: a part with result chunk limit is read as timed out, so only its c
   const after = await s.meta();
   assert.equal(after.reformat.state, "done");
   assert.equal(after.reformat.reformatted, 2);
+});
+
+const WORKERS_NOTICE = "Reformat runs in this process: pi-dent job workers are not available.";
+
+// specs/web-fetch.md#reuse: a pending worker check is awaited before the decision.
+test("workers: pending, the call awaits ready and registers when it fulfils with true", async (t) => {
+  const s = await setup(t, 1);
+  const fake = busFor(s, { workers: "pending" });
+  const pending = s.go({}, { events: fake.bus });
+  await until(async () => fake.actions().includes("probe"));
+  await turn();
+  assert.deepEqual(fake.actions(), ["probe"]);
+  fake.ready(true);
+  const result = await pending;
+  assert.deepEqual(result.details.task, { taskId: "t1", joined: false });
+  assert.equal(result.details.notices.includes(WORKERS_NOTICE), false);
+  assert.equal((await fake.jobs[0]?.settled)?.status, "completed");
+});
+
+// specs/web-fetch.md#reuse: workers false, whether pending first or at once, is standalone with the notice.
+for (const workers of ["pending", false] as const) {
+  test(`workers: ${String(workers)} then false runs the task in this process with the workers notice`, async (t) => {
+    const gates = gated();
+    const s = await setup(t, 1, gates.reply);
+    const fake = busFor(s, { workers });
+    const pending = s.go({}, { events: fake.bus });
+    if (workers === "pending") {
+      await until(async () => fake.actions().includes("probe"));
+      fake.ready(false);
+    }
+    const result = await pending;
+    assert.deepEqual(result.details.task, { taskId: null, joined: false });
+    assert.ok(result.details.notices.includes(WORKERS_NOTICE));
+    // A call joining that task gets the notice too.
+    const joined = await s.go({}, { events: fake.bus });
+    assert.deepEqual(joined.details.task, { taskId: null, joined: true });
+    assert.ok(joined.details.notices.includes(WORKERS_NOTICE));
+    assert.deepEqual(fake.actions(), ["probe", "probe"]);
+    gates.open(0);
+    await s.instance.idle();
+    assert.equal((await s.meta()).reformat.state, "done");
+  });
+}
+
+// specs/web-fetch.md#reuse, case 4: a standalone task of this process is joined even when workers are true.
+test("workers: a standalone task of the process is joined, with no register, while workers is true", async (t) => {
+  const gates = gated();
+  const s = await setup(t, 1, gates.reply);
+  await s.go();
+  const fake = busFor(s);
+  const joined = await s.go({}, { events: fake.bus });
+  assert.deepEqual(joined.details.task, { taskId: null, joined: true });
+  assert.equal(fake.actions().includes("register"), false);
+  assert.equal(joined.details.notices.includes(WORKERS_NOTICE), false);
+  gates.open(0);
+  await s.instance.idle();
+  assert.equal(s.stub.prompts.length, 1);
+});
+
+/** A holder record of `.lock` or `.lock.break` held by the job `jobId`. */
+const jobRecord = (jobId: string): string =>
+  JSON.stringify({
+    pid: 1,
+    thread: 1,
+    job: jobId,
+    token: randomUUID(),
+    takenAt: new Date().toISOString(),
+  });
+
+// specs/web-fetch.md#reformat-task, specs/web-fetch.md#entry-lock: the onEnd handler.
+test("termination: onEnd breaks the job's .lock and .lock.break at once, writes nothing while a job of the key is live, then records interrupted", async (t) => {
+  const s = await setup(t, 2, () => ({ hang: true }));
+  const warnings: string[] = [];
+  const fake = busFor(s);
+  await s.go({}, { events: fake.bus, notify: (message) => warnings.push(message) });
+  await until(async () => (await s.meta()).reformat?.state === "running");
+  const job = fake.jobs[0];
+  assert.ok(job !== undefined);
+  const jobId = (job.input as { jobId: string }).jobId;
+  const lock = join(s.dir, ".lock");
+  const breaking = join(s.dir, ".lock.break");
+  const onEnd = fake.requests.find((request) => request.action === "register")?.onEnd as (
+    end: unknown,
+  ) => Promise<void>;
+  // While the job is live, the handler breaks its locks and writes nothing.
+  await writeFile(lock, jobRecord(jobId));
+  await writeFile(breaking, jobRecord(jobId));
+  await onEnd({ status: "cancelled", result: "early", started: true, terminated: true });
+  assert.deepEqual([await exists(lock), await exists(breaking)], [false, false]);
+  assert.equal((await s.meta()).reformat.state, "running");
+  // Its worker is terminated with a fresh `.lock` of its jobId left: broken at once, well within `lockLease`.
+  await writeFile(lock, jobRecord(jobId));
+  const start = performance.now();
+  fake.terminate(job);
+  const ended = await job.ended;
+  assert.ok(performance.now() - start < 2000);
+  assert.equal(ended.terminated, true);
+  assert.equal(await exists(lock), false);
+  const meta = await s.meta();
+  assert.equal(meta.reformat.state, "interrupted");
+  assert.equal(meta.reformat.report, ended.result);
+  assert.match(meta.reformat.finishedAt, /^\d{4}-/);
+  assert.deepEqual(warnings, []);
+  await fake.reap(job);
+});
+
+// specs/web-fetch.md#reformat-task: a job that could not start leaves the entry unchanged and is reported.
+test("termination: a job that could not start sends its notify warning and leaves the entry unchanged", async (t) => {
+  const s = await setup(t, 1);
+  const warnings: string[] = [];
+  const fake = busFor(s, { modules: { [JOB_MODULE]: {} as JobModule } });
+  await s.go({}, { events: fake.bus, notify: (message) => warnings.push(message) });
+  const ended = await fake.jobs[0]?.ended;
+  assert.equal(ended?.started, false);
+  assert.deepEqual(warnings, [
+    "pi-dent-web-fetch: Extension task could not start: the module exports no run function",
+  ]);
+  assert.equal((await s.meta()).reformat, null);
+});
+
+// specs/web-fetch.md#reuse: unexpected `find` and `cancel` answers, each the tool error with no register.
+const OLD_JOB = { jobId: "j0", model: "stub/fast", sourceSha256: "old", budget: 900_000 };
+for (const [name, answer, reason] of [
+  ["a refused find", { find: () => ({ ok: false, error: "find failed" }) }, "find failed"],
+  [
+    "a find of another shape",
+    { find: () => ({ ok: true, live: "yes" }) },
+    "unexpected find answer",
+  ],
+  [
+    "a find whose input is not a job input",
+    { find: () => ({ ok: true, live: true, stopping: false, input: 7 }) },
+    "unexpected find answer",
+  ],
+  [
+    "a refused cancel",
+    {
+      find: () => ({ ok: true, live: true, stopping: false, input: OLD_JOB }),
+      cancel: () => ({ ok: false, error: "cancel failed" }),
+    },
+    "cancel failed",
+  ],
+  [
+    "a cancel of another shape",
+    {
+      find: () => ({ ok: true, live: true, stopping: false, input: OLD_JOB }),
+      cancel: () => ({ ok: true }),
+    },
+    "unexpected cancel answer",
+  ],
+  [
+    "a cancel that cancelled nothing",
+    {
+      find: () => ({ ok: true, live: true, stopping: false, input: OLD_JOB }),
+      cancel: () => ({ ok: true, cancelled: false }),
+    },
+    "unexpected cancel answer",
+  ],
+] as const) {
+  test(`unexpected answers: ${name} is the tool error, with no register`, async (t) => {
+    const s = await setup(t, 1);
+    const fake = busFor(s, { answer });
+    await assert.rejects(s.go({}, { events: fake.bus }), {
+      message: `WebFetch: cannot register the reformat task: ${reason}`,
+    });
+    assert.equal(fake.actions().includes("register"), false);
+    assert.equal(s.stub.prompts.length, 0);
+  });
+}
+
+// specs/web-fetch.md#reuse: in a call with action fetch, an unexpected find answer is a notice and no job.
+test("unexpected answers: a fetch call's refused find adds its notice and reports no job", async (t) => {
+  const s = await setup(t, 1);
+  const meta = await s.meta();
+  const now = new Date(Date.now() - 1000).toISOString();
+  meta.reformat = {
+    model: "stub/fast",
+    sourceSha256: meta.extractedSha256,
+    state: "running",
+    pid: process.pid,
+    startedAt: now,
+    progressAt: now,
+    updatedAt: now,
+    finishedAt: null,
+    report: null,
+    chunks: 1,
+    pending: 1,
+    reformatted: 0,
+    kept: {},
+    parts: [{ result: "pending", length: block(0).length }],
+  };
+  await writeFile(join(s.dir, "meta.json"), JSON.stringify(meta));
+  const fake = busFor(s, { answer: { find: () => ({ ok: false, error: "find failed" }) } });
+  const shown = await s.go({ action: "fetch" }, { events: fake.bus });
+  assert.ok(
+    shown.details.notices.includes("Cannot ask pi-dent for the reformat task: find failed."),
+  );
+  // No job: a running state of this process's pid is orphaned, so interrupted.
+  assert.equal(
+    line(shown, "Reformat: "),
+    "Reformat: stub/fast: interrupted, 0 of 1 chunks settled",
+  );
+  assert.deepEqual(fake.actions(), ["find"]);
 });

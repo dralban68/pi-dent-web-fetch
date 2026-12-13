@@ -53,6 +53,7 @@ export interface JobLimits {
   readonly chunk: number;
   readonly heartbeat: number;
   readonly stop: number;
+  readonly orphan: number;
   readonly lockRefresh: number;
   readonly lockLease: number;
 }
@@ -81,9 +82,6 @@ export interface JobOutcome {
   readonly status: "completed" | "failed" | "cancelled";
   readonly result: string;
 }
-
-/** `orphan` of specs/web-fetch.md#reuse, in ms: no job input carries it. */
-export const ORPHAN_MS = 90_000;
 
 /** The cause text of a task stopped for a newer extraction (specs/web-fetch.md#reuse, case 3). */
 export const REPLACED_CAUSE = "the extraction was replaced by a newer fetch";
@@ -173,11 +171,15 @@ function failureReason(error: unknown): string {
   return errorMessage(error).replace(/^WebFetch: /, "");
 }
 
-/** Whether a `running` state of another process is recent (specs/web-fetch.md#reformat-task). */
-function runsElsewhere(reformat: ReformatMeta | null, pid: number): reformat is ReformatMeta {
+/** Whether a `running` state of another process is at most `orphanMs` old (specs/web-fetch.md#reformat-task). */
+function runsElsewhere(
+  reformat: ReformatMeta | null,
+  pid: number,
+  orphanMs: number,
+): reformat is ReformatMeta {
   if (reformat === null || reformat.state !== "running" || reformat.pid === pid) return false;
   const updated = reformat.updatedAt === null ? Number.NaN : Date.parse(reformat.updatedAt);
-  return Date.now() - updated <= ORPHAN_MS;
+  return Date.now() - updated <= orphanMs;
 }
 
 class ReformatJob {
@@ -319,7 +321,7 @@ class ReformatJob {
           this.end({ kind: "nothing", meta: reformat });
           return false;
         }
-        if (runsElsewhere(reformat, pid)) {
+        if (runsElsewhere(reformat, pid, this.input.limits.orphan)) {
           this.end({ kind: "other", model: reformat.model });
           return false;
         }
