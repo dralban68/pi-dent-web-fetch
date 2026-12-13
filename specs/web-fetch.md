@@ -319,7 +319,7 @@ failed response's body is discarded and its connection closed.
 Before retry `<n>` (1 or 2) the call waits, in the `retry` stage, `backoff` × 3^(`<n>` − 1) ×
 a random factor of at least 1 and below 1.5; `backoff` is 500 ms. When the failed response
 carried a valid `Retry-After` header ([RFC 9110], Section 10.2.3), its delay is a number of
-seconds (digits only), or an HTTP date in the IMF-fixdate form ([RFC 9110], Section 5.6.7)
+seconds (digits only, at most 9007199254740991), or an HTTP date in the IMF-fixdate form ([RFC 9110], Section 5.6.7)
 minus the current time, at least 0, rounded up to whole seconds; another value, the obsolete
 date forms included, is not valid and is ignored. The wait is then the larger of that delay and
 the backoff. The call MUST NOT make a retry whose wait would end at or after the deadline: it
@@ -505,7 +505,8 @@ of `meta.json`; or, for [reuse and resume](#reuse), the read of `reformat` throu
 request or the start in this process. It ends when that work ends, or at the latest when the call
 that holds it settles, whatever its write does then. Each
 `meta.json` write starts from the latest one, so a revalidation and a task lose none of each
-other's fields.
+other's fields, and a 304's write first checks that the entry is still the one it revalidates
+([freshness](#freshness)).
 
 After its `meta.json` is renamed, a write removes every file of the entry directory named `file.`
 plus an extension that this `meta.json` does not name as `fileName`; a removal that fails adds the
@@ -539,6 +540,11 @@ that holds a raw file ([raw file](#raw-file)) and whose `accept` equals the call
   `meta.json` with `fetchedAt` changed, and `etag` and `lastModified` each replaced by the 304's
   `ETag` and `Last-Modified` when it carries that header, and nothing else changed; the entry is
   served with status `revalidated`. A 200–299 response replaces the entry, with status `fetched`.
+  When, in the turn of the 304's write ([writing](#writing)), `meta.json` no longer has the
+  `fetchedAt`, `contentSha256` and `fileSha256` the `cache` stage read, another write replaced
+  the entry: the call writes nothing and serves the entry it now finds, unchanged, with status
+  `cached`; when it finds no entry, the write fails with the reason
+  `the entry changed during revalidation`.
 - With `maxAgeHours` 0 no such entry is fresh: every such call revalidates, with a conditional
   request when the entry has a validator, else with a request without one, whose 200–299
   response replaces the entry.
@@ -1424,7 +1430,7 @@ sentence the tool adds to state a fallback or a recovered problem.
 `content.md` and of the file holding the extraction, `extracted.md` or else `content.md`,
 [location](#cache-location)), `absolutePath` and `contentPath` (both the absolute path of
 `content.md`), `cacheDir` (the absolute cache directory), `url` (the final URL), `finalUrl` (the
-same value), `requestedUrl` (the `url` parameter as given, which is `meta.json`'s `url`),
+same value), `requestedUrl` (the `url` parameter as given),
 `canonicalUrl`, `title` (string or null), `fetchedAt` (the served entry's, so on `stale` the
 time of the copy served), `length` (number),
 `previewLength` (number), `reformat` (the entry's `reformat`, [entry layout](#entry-layout)), `metaPath` (the display path of
@@ -1652,7 +1658,8 @@ connection reset (`httpStatus` null, `error.code` `ECONNRESET`, `attempts` 2), a
 after a 429 with `Retry-After: 3600` (`error.retryAfter` 3600, the message's
 `Retry-After 3600 s`); `attempts` 1 after an unknown host; an entry of an older version
 with `fileName` null, fetched without validators though fresh; `maxAgeHours` 0 revalidating
-every call, with and without a validator; `accept` sent as the header on every hop and retry, an
+every call, with and without a validator; a 304 arriving after a concurrent 200 replaced the
+entry, served `cached` with the newer entry unchanged; `accept` sent as the header on every hop and retry, an
 `accept` differing from the entry's fetched without validators though fresh, and each refused
 `accept` (empty, 257 characters, CR, LF) with its tool error; a 404 and a 500 failing with no
 entry written, and serving the stale copy over an entry; and the reformat skip notice for data
@@ -1661,10 +1668,13 @@ text and `text/plain`.
 Retry tests MUST set `backoff` through the seam and cover: a 503, then a 200, served `fetched`
 with `attempts` 2, the `Attempts:` line and one retry progress update; three 503s failing with
 `WebFetch: HTTP 503 from <final URL> (after 3 attempts)`; a 429 with `Retry-After: 1` waiting at
-least 1 s, one with an IMF-fixdate, one with an asctime date ignored, and one whose
+least 1 s, one with an IMF-fixdate, one with an asctime date ignored, one with a number of
+seconds above 9007199254740991 ignored, and one whose
 `Retry-After` ends past the deadline failing after one attempt; a wait above 2147483647 ms,
 under a faked clock, not ended early; a
-connection reset, then a 200; a hop that sends no headers past `request`, then a 200; a redirect
+connection reset, then a 200; a hop that sends no headers past `request`, then a 200; a hop that
+sends its headers and no body byte past `body`, then a 200; a failed response's connection
+closed before the server sends its body; a redirect
 followed by a 503, retried from the canonical URL; a 404, a 500, a refused address and an
 unknown host, each failing after one attempt; a network error's text carrying its code, never
 `fetch failed` alone; and the abort signal during the wait ending with `WebFetch: cancelled`.
