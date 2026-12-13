@@ -168,12 +168,46 @@ test("timeout-and-cap: a resolution that never answers ends at the idle bound", 
   assert.ok(outcome.ms < AT_IDLE.deadline, `settled after ${outcome.ms} ms`);
 });
 
+// specs/web-fetch.md#retries: each attempt's hop ends at the idle bound, and is retried.
 test("timeout-and-cap: a hop that sends no headers ends at the idle bound", async (t) => {
   const { server, cwd, url, resolve } = await setup(t);
   silent(server, "/page");
-  const outcome = await settle(call(cwd, { url }, { resolve, limits: AT_IDLE }));
-  failedWith(outcome, timedOut("request"));
+  const limits = { ...AT_IDLE, backoff: 10 };
+  const outcome = await settle(call(cwd, { url }, { resolve, limits }));
+  failedWith(
+    outcome,
+    /^WebFetch: timed out in request after \d+\.\d s: http:\/\/pages\.test:\d+\/page \(after 3 attempts\)$/,
+  );
   assert.ok(outcome.ms < AT_IDLE.deadline, `settled after ${outcome.ms} ms`);
+});
+
+// specs/web-fetch.md#timeout-and-cap, specs/web-fetch.md#test-seam: `retry`, reached through a 503.
+test("timeout-and-cap: a stalled retry stage settles by the deadline with its timeout error", async (t) => {
+  const { server, cwd, url, resolve } = await setup(t);
+  server.route("/page", (_req, res) => res.writeHead(503).end());
+  const limits = { ...AT_DEADLINE, backoff: 10 };
+  const outcome = await settle(call(cwd, { url }, { resolve, limits, stall: "retry" }));
+  failedWith(outcome, timedOut("retry"));
+  assert.ok(outcome.ms <= limits.deadline + 1000, `settled after ${outcome.ms} ms`);
+});
+
+// specs/web-fetch.md#stale-copy: a timeout in `retry` serves the entry stale.
+test("stale-copy: a stalled retry stage with an entry serves it stale by the deadline", async (t) => {
+  const { server, cwd, url, resolve } = await setup(t);
+  const first = await call(cwd, { url }, { resolve });
+  server.route("/page", (_req, res) => res.writeHead(503).end());
+  const limits = { ...AT_DEADLINE, backoff: 10 };
+  const outcome = await settle(
+    call(cwd, { url, refresh: true }, { resolve, limits, stall: "retry" }),
+  );
+  assert.ok(outcome.result !== undefined, outcome.error?.message ?? "no result");
+  assert.ok(outcome.ms <= limits.deadline + 1000, `settled after ${outcome.ms} ms`);
+  assert.equal(outcome.result.details.status, "stale");
+  assert.match(
+    outcome.result.details.notices.at(-1) ?? "",
+    /^Refetch failed \(WebFetch: timed out in retry after /,
+  );
+  assert.equal(outcome.result.details.fetchedAt, first.details.fetchedAt);
 });
 
 test("timeout-and-cap: an unencoded body that stalls ends at the idle bound", async (t) => {

@@ -1,7 +1,8 @@
 /**
  * The request: address guard, redirects, timeout, cancellation and size cap
  * (specs/web-fetch.md#request-headers, specs/web-fetch.md#address-guard,
- * specs/web-fetch.md#redirects, specs/web-fetch.md#timeout-and-cap, specs/web-fetch.md#responses).
+ * specs/web-fetch.md#redirects, specs/web-fetch.md#timeout-and-cap, specs/web-fetch.md#responses),
+ * and what decides a retry (specs/web-fetch.md#retries).
  * Uses `node:http` and `node:https` so that each connection goes to the
  * address the guard checked.
  */
@@ -16,7 +17,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
 import { blockedKind, canonicalIp, isLocalhostName, resolveAddresses } from "./address.ts";
 import { isTextMediaType, mediaType } from "./decode.ts";
-import { WebFetchError, WebFetchTimeoutError, errorMessage, type TimeoutStage } from "./errors.ts";
+import { WebFetchError, WebFetchTimeoutError, errorReason, type TimeoutStage } from "./errors.ts";
 import { stepTimer } from "./timer.ts";
 
 export const MAX_REDIRECTS = 5;
@@ -27,6 +28,50 @@ export const MAX_BODY_BYTES = 10 * 1024 * 1024;
 /** The cap of specs/web-fetch.md#timeout-and-cap for stored files, PDFs included (5.8). */
 export const MAX_STORED_BYTES = 50 * 1024 * 1024;
 export const ACCEPT = "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/pdf;q=0.7";
+
+/** specs/web-fetch.md#retries: the most attempts of a call, and `backoff` in ms. */
+export const MAX_ATTEMPTS = 3;
+export const BACKOFF_MS = 500;
+/** The final statuses that make a retry (specs/web-fetch.md#responses, specs/web-fetch.md#retries). */
+const RETRY_STATUSES = new Set([429, 502, 503, 504]);
+/** The network and resolution error codes that make a retry (specs/web-fetch.md#retries). */
+const RETRY_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "EPIPE"]);
+
+const IMF_FIXDATE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * The delay of a valid `Retry-After` in whole seconds (specs/web-fetch.md#retries): digits only, a safe integer, or
+ * an IMF-fixdate minus `now`, at least 0, rounded up; null for any other value.
+ */
+export function retryAfterSeconds(value: string | null, now: number): number | null {
+  if (value === null) return null;
+  const text = value.trim();
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isSafeInteger(seconds) ? seconds : null;
+  }
+  const match = IMF_FIXDATE.exec(text);
+  if (match === null) return null;
+  const [, day, month, year, hour, minute, second] = match;
+  const parts = [year, day, hour, minute, second].map(Number);
+  const [y = 0, d = 0, h = 0, m = 0, s = 0] = parts;
+  const monthIndex = MONTHS.indexOf(month ?? "");
+  const at = Date.UTC(y, monthIndex, d, h, m, s);
+  const date = new Date(at);
+  // A date the calendar does not hold (31 Feb, hour 24) is not valid.
+  if (date.getUTCDate() !== d || date.getUTCHours() !== h || date.getUTCMinutes() !== m) {
+    return null;
+  }
+  if (date.getUTCSeconds() !== s || date.getUTCMonth() !== monthIndex) return null;
+  return Math.ceil(Math.max(0, at - now) / 1000);
+}
+
+/** The backoff before retry `n` (1 or 2), in ms (specs/web-fetch.md#retries). */
+export function backoffMs(n: number, backoff: number, random: number = Math.random()): number {
+  return backoff * 3 ** (n - 1) * (1 + random / 2);
+}
 
 /** Every address of a host name (the test seam of specs/web-fetch.md#test-seam). */
 export type Resolver = (hostname: string) => Promise<string[]>;
@@ -51,6 +96,8 @@ export interface FetchRequest {
   readonly url: string;
   readonly userAgent: string;
   readonly validators?: Validators | undefined;
+  /** The `Accept` value (specs/web-fetch.md#request-headers); `ACCEPT` when absent. */
+  readonly accept?: string | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly resolve: Resolver;
   readonly allowedAddresses: ReadonlySet<string>;
@@ -173,7 +220,11 @@ async function guardedAddress(
       );
     } catch (error) {
       if (error instanceof WebFetchError) throw error;
-      throw new WebFetchError("fetch", `WebFetch: cannot resolve ${host}: ${errorMessage(error)}`);
+      const { reason, code } = errorReason(error);
+      throw new WebFetchError("fetch", `WebFetch: cannot resolve ${host}: ${reason}`, {
+        code,
+        retryable: code !== null && RETRY_CODES.has(code),
+      });
     }
     if (addresses.length === 0) {
       throw new WebFetchError("fetch", `WebFetch: cannot resolve ${host}: no addresses`);
@@ -301,7 +352,7 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResponse> {
   };
   const headers: Record<string, string> = {
     "user-agent": request.userAgent,
-    accept: ACCEPT,
+    accept: request.accept ?? ACCEPT,
     "accept-encoding": "gzip, deflate, br",
   };
   if (request.validators?.etag != null) headers["if-none-match"] = request.validators.etag;
@@ -310,6 +361,8 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResponse> {
   }
 
   let hop = request.url;
+  // specs/web-fetch.md#retries: a `body` stage that passes its bound before the first byte makes a retry.
+  let received = false;
   try {
     let url = new URL(request.url);
     for (let redirects = 0; ; redirects += 1) {
@@ -348,8 +401,13 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResponse> {
         headers["if-none-match"] !== undefined || headers["if-modified-since"] !== undefined;
       const ok = (status >= 200 && status <= 299) || (status === 304 && hasValidator);
       if (!ok) {
-        response.resume();
-        throw new WebFetchError("fetch", `WebFetch: HTTP ${status} from ${hop}`);
+        // specs/web-fetch.md#retries: a failed response's body is discarded and its connection closed.
+        response.destroy();
+        throw new WebFetchError("fetch", `WebFetch: HTTP ${status} from ${hop}`, {
+          httpStatus: status,
+          retryAfter: retryAfterSeconds(header(response.headers, "retry-after"), Date.now()),
+          retryable: RETRY_STATUSES.has(status),
+        });
       }
       if (status === 304) {
         response.resume();
@@ -368,7 +426,10 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResponse> {
           ? MAX_BODY_BYTES
           : MAX_STORED_BYTES);
       const body = await runStage("body", clock, idleMs, (signal, touch) =>
-        readBody(response, maxBytes, hop, signal, touch),
+        readBody(response, maxBytes, hop, signal, () => {
+          received = true;
+          touch();
+        }),
       );
       return {
         status,
@@ -380,8 +441,25 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResponse> {
       };
     }
   } catch (error) {
+    if (error instanceof WebFetchTimeoutError) {
+      // specs/web-fetch.md#retries: the bound of `request`, or of `body` before its first byte.
+      const retryable = error.stage === "request" || (error.stage === "body" && !received);
+      if (!retryable) throw error;
+      throw new WebFetchTimeoutError(
+        error.stage,
+        (performance.now() - clock.start) / 1000,
+        clock.url,
+        {
+          retryable,
+        },
+      );
+    }
     if (error instanceof WebFetchError) throw error;
-    throw new WebFetchError("fetch", `WebFetch: fetching ${hop} failed: ${errorMessage(error)}`);
+    const { reason, code } = errorReason(error);
+    throw new WebFetchError("fetch", `WebFetch: fetching ${hop} failed: ${reason}`, {
+      code,
+      retryable: code !== null && RETRY_CODES.has(code),
+    });
   } finally {
     cancelBudget();
   }

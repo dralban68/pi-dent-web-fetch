@@ -5,6 +5,7 @@ import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/p
 import { basename, join } from "node:path";
 
 import { WebFetchError, errorMessage } from "./errors.ts";
+import { ACCEPT } from "./http.ts";
 import { relativeUnder, type CacheLocation } from "./location.ts";
 import { EntryLockError, checkEntryLock, withEntryLock } from "./lock.ts";
 
@@ -80,18 +81,20 @@ export interface Meta {
   readonly contentType: string;
   readonly etag: string | null;
   readonly lastModified: string | null;
+  /** The `Accept` value of the fetch (specs/web-fetch.md#entry-layout); absent only in an older entry. */
+  readonly accept?: string;
   readonly title: string | null;
   readonly bytes: number;
-  /** The stored file's name (`file.<ext>`, 5.8), null when the entry stores no file. */
+  /** The raw file's name (`file.<ext>`, specs/web-fetch.md#raw-file), null when the entry holds none. */
   readonly fileName?: string | null;
-  /** The stored file's size in bytes, null when the entry stores no file. */
+  /** The raw file's size in bytes, null when the entry holds none. */
   readonly fileBytes?: number | null;
   readonly extractedSha256: string;
   /** Whether the extraction is the fallback of specs/web-fetch.md#extraction-worker; absent only in an older entry. */
   readonly plainText?: boolean;
   /** SHA-256 of `content.md`; absent only in an entry written by an older version (specs/web-fetch.md#entry-layout). */
   readonly contentSha256?: string;
-  /** SHA-256 of the stored file, null when the entry stores none; absent only in an older entry (specs/web-fetch.md#entry-layout). */
+  /** SHA-256 of the raw file, null when the entry holds none; absent only in an older entry (specs/web-fetch.md#entry-layout). */
   readonly fileSha256?: string | null;
   /** The model whose output `content.md` holds; absent only in an older entry (specs/web-fetch.md#entry-layout). */
   readonly contentModel?: string | null;
@@ -311,6 +314,8 @@ export function isMeta(value: unknown): value is Meta {
     isString(value.contentType) &&
     isNullableString(value.etag) &&
     isNullableString(value.lastModified) &&
+    // An entry written by an older version may lack `accept`, which is read as the default.
+    (value.accept === undefined || isString(value.accept)) &&
     isNullableString(value.title) &&
     isNumber(value.bytes) &&
     // Entries written by an older version may lack both fields; they store no file.
@@ -427,6 +432,12 @@ export interface EntryWrite {
    * and removes the chunk files.
    */
   readonly fromFetch?: boolean;
+  /**
+   * A 304's write (specs/web-fetch.md#freshness): the entry it revalidates. When `meta.json` no
+   * longer has its `fetchedAt`, `contentSha256` and `fileSha256`, the write writes nothing and
+   * returns the entry on disk as `replaced`.
+   */
+  readonly revalidates?: Meta;
 }
 
 export interface WriteOutcome {
@@ -436,6 +447,8 @@ export interface WriteOutcome {
   readonly content: string;
   /** What the call reports, e.g. a stored file that could not be removed (specs/web-fetch.md#writing). */
   readonly notices: readonly string[];
+  /** The entry another write left in place of the one a 304 revalidates; nothing was written. */
+  readonly replaced?: Entry;
 }
 
 /**
@@ -497,6 +510,24 @@ async function writeLocked(
   notices: string[],
   signal: AbortSignal | undefined,
 ): Promise<WriteOutcome> {
+  if (entry.revalidates !== undefined) {
+    // specs/web-fetch.md#freshness: a 304 whose entry another write replaced writes nothing.
+    const latest = await readEntryFiles(paths);
+    if (typeof latest === "string") {
+      throw new CacheWriteError(paths.dir, "the entry changed during revalidation", {
+        renamed: false,
+        cut: false,
+      });
+    }
+    const was = entry.revalidates;
+    if (
+      latest.meta.fetchedAt !== was.fetchedAt ||
+      latest.meta.contentSha256 !== was.contentSha256 ||
+      latest.meta.fileSha256 !== was.fileSha256
+    ) {
+      return { meta: latest.meta, content: latest.content, notices, replaced: latest };
+    }
+  }
   const { write, dropChunks } =
     entry.fromFetch === true
       ? await mergeLatest(paths, entry)
@@ -723,7 +754,14 @@ function normalizeMeta(meta: Meta, rawReformat: unknown, hasExtracted: boolean):
   const legacy = hasExtracted ? (reformat?.model ?? null) : null;
   const contentModel = meta.contentModel === undefined ? legacy : meta.contentModel;
   const files = meta.fileName === undefined ? { fileName: null, fileBytes: null } : {};
-  return { ...meta, ...files, contentModel, reformat, plainText: meta.plainText ?? false };
+  return {
+    ...meta,
+    ...files,
+    accept: meta.accept ?? ACCEPT,
+    contentModel,
+    reformat,
+    plainText: meta.plainText ?? false,
+  };
 }
 
 /**

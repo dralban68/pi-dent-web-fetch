@@ -9,6 +9,18 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+  - id: attempt
+    label: attempt
+    meaning: "One run of a fetch's requests and redirects, starting when the address guard checks the canonical URL's host."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: shared
+    status: active
+    history:
+      - date: 2026-12-13
+        op: add
+      - date: 2026-12-13
+        op: update
   - id: block
     label: block
     meaning: "A maximal run of extracted.md's lines between blank lines, never splitting a fenced code block, from which chunks are packed."
@@ -85,7 +97,7 @@ terms:
         op: update
   - id: cache-entry
     label: cache entry
-    meaning: "The folder holding one canonical URL's cached files: content.md, extracted.md, meta.json with the hashes of the others, any stored file, and the reformat task's chunk files."
+    meaning: "The folder holding one canonical URL's cached files: content.md, extracted.md, the raw file, meta.json with the hashes of the others, and the reformat task's chunk files."
     owner: specs/web-fetch.md
     group: WebFetch
     key: shared
@@ -96,6 +108,9 @@ terms:
       - date: 2026-12-12
         op: update
         meaning: "The folder holding one canonical URL's cached files: content.md, extracted.md, meta.json and any stored file."
+      - date: 2026-12-13
+        op: update
+        meaning: "The folder holding one canonical URL's cached files: content.md, extracted.md, meta.json with the hashes of the others, any stored file, and the reformat task's chunk files."
   - id: canonical-url
     label: canonical URL
     meaning: "The requested URL with its fragment and tracking parameters removed and the rest sorted, which names the cache entry and is the URL actually requested."
@@ -324,11 +339,13 @@ terms:
     meaning: "The URL of the last hop of a fetch, the one whose response is not a redirect."
     owner: specs/web-fetch.md
     group: WebFetch
-    key: local
+    key: shared
     status: active
     history:
       - date: 2026-11-26
         op: add
+      - date: 2026-12-13
+        op: update
   - id: fresh-entry
     label: fresh entry
     meaning: "A cache entry younger than maxAgeHours, served with status cached and no network access."
@@ -579,6 +596,16 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+  - id: raw-file
+    label: raw file
+    meaning: "The response body after content decoding, stored byte for byte as file.<ext> by every fetch that writes the entry."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: shared
+    status: active
+    history:
+      - date: 2026-12-13
+        op: add
   - id: reduction
     label: reduction
     meaning: "A Markdown text's triple of code list, URL list and markup-free text, which the exact-content check compares."
@@ -639,6 +666,18 @@ terms:
       - date: 2026-12-12
         op: add
       - date: 2026-12-12
+        op: update
+  - id: retry
+    label: retry
+    meaning: "A new attempt after a retryable failure, waited for with backoff or Retry-After and never past the deadline."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: shared
+    status: active
+    history:
+      - date: 2026-12-13
+        op: add
+      - date: 2026-12-13
         op: update
   - id: revalidation
     label: revalidation
@@ -702,7 +741,7 @@ terms:
         op: add
   - id: stage
     label: stage
-    meaning: "One named step of a WebFetch call (cache, resolve, request, body, extract, write, reformat), each with its own bound."
+    meaning: "One named step of a WebFetch call (cache, resolve, request, body, retry, extract, write, reformat), each with its own bound."
     owner: specs/web-fetch.md
     group: WebFetch
     key: shared
@@ -712,6 +751,9 @@ terms:
         op: add
       - date: 2026-12-12
         op: update
+      - date: 2026-12-13
+        op: update
+        meaning: "One named step of a WebFetch call (cache, resolve, request, body, extract, write, reformat), each with its own bound."
   - id: stale-copy
     label: stale copy
     meaning: "An existing cache entry served unchanged, with status stale and a notice, when a refetch fails."

@@ -36,21 +36,25 @@ In this spec, cwd means the context's `cwd` of the call.
 
 The extension MUST register exactly one tool, with `name` `WebFetch` and `label` `Web Fetch`.
 
-| Parameter     | Type    | Required | Default                     | Meaning                                                                                                                                                                           |
-| ------------- | ------- | -------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `url`         | string  | yes      |                             | The page to fetch                                                                                                                                                                 |
-| `refresh`     | boolean | no       | `false`                     | Fetch unconditionally, even when fresh ([freshness](#freshness))                                                                                                                  |
-| `maxAgeHours` | number  | no       | `24`                        | Freshness limit in hours, minimum 0 (inclusive)                                                                                                                                   |
-| `action`      | string  | no       | `fetch`                     | `fetch`, or `reformat`: fetch, then start, resume or join the entry's reformat task ([reformat](#reformat))                                                                       |
-| `cache`       | string  | no       | [location](#cache-location) | The cache location ([location](#cache-location))                                                                                                                                  |
-| `timeout`     | number  | no       | `300`; `900` for `reformat` | Seconds, above 0, with no upper limit: the call's timeout ([deadline, cancellation and size cap](#timeout-and-cap)), or for `reformat` the task's budget ([task](#reformat-task)) |
+| Parameter     | Type    | Required | Default                             | Meaning                                                                                                                                                                           |
+| ------------- | ------- | -------- | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`         | string  | yes      |                                     | The page to fetch                                                                                                                                                                 |
+| `refresh`     | boolean | no       | `false`                             | Fetch unconditionally, even when fresh ([freshness](#freshness))                                                                                                                  |
+| `maxAgeHours` | number  | no       | `24`                                | Freshness limit in hours, minimum 0 (inclusive)                                                                                                                                   |
+| `action`      | string  | no       | `fetch`                             | `fetch`, or `reformat`: fetch, then start, resume or join the entry's reformat task ([reformat](#reformat))                                                                       |
+| `cache`       | string  | no       | [location](#cache-location)         | The cache location ([location](#cache-location))                                                                                                                                  |
+| `timeout`     | number  | no       | `300`; `900` for `reformat`         | Seconds, above 0, with no upper limit: the call's timeout ([deadline, cancellation and size cap](#timeout-and-cap)), or for `reformat` the task's budget ([task](#reformat-task)) |
+| `accept`      | string  | no       | [request headers](#request-headers) | The `Accept` header of every request ([request headers](#request-headers))                                                                                                        |
 
 The schema MUST declare `minimum: 0` for `maxAgeHours`; the tool MUST also refuse a negative or
 non-finite `maxAgeHours` with the tool error `WebFetch: maxAgeHours must be a number of 0 or more`.
 It MUST declare the two values of `action` as an enumeration, and refuse any other with the tool
 error `WebFetch: action must be "fetch" or "reformat"`. It MUST
 declare `exclusiveMinimum: 0` and no maximum for `timeout`, and refuse a `timeout` of 0 or less or
-a non-finite one with the tool error `WebFetch: timeout must be a number above 0`.
+a non-finite one with the tool error `WebFetch: timeout must be a number above 0`. It MUST declare
+`minLength: 1` and `maxLength: 256` for `accept`, and refuse an `accept` that is empty, longer
+than 256 characters, or holds a character other than U+0020 to U+007E (CR and LF included) with
+the tool error `WebFetch: accept must be 1 to 256 printable ASCII characters`.
 
 The parameters `reformat` and `wait` of earlier versions were removed. The schema MUST let both
 reach `execute` with any value, and the tool MUST refuse a call that carries `reformat`, whatever
@@ -108,7 +112,7 @@ The library MUST provide a factory that builds the tool from these options:
 A key of `limits` replaces the duration this spec names with that key in code font: `deadline`,
 the default of the `timeout` parameter, `idle` and `reserve` (which then applies as given, without
 the tenth of the timeout)
-([deadline, cancellation and size cap](#timeout-and-cap)), `chunk`
+([deadline, cancellation and size cap](#timeout-and-cap)), `backoff` ([retries](#retries)), `chunk`
 ([completion](#completion)), `heartbeat`, `budget` and `stop` ([task](#reformat-task)), `orphan`
 ([reuse and resume](#reuse)), and `lockRefresh` and `lockLease` ([entry lock](#entry-lock));
 `chunk`, `heartbeat`, `budget`, `stop`, `orphan`, `lockRefresh` and `lockLease` reach a task through its
@@ -159,16 +163,21 @@ The tool MUST request the canonical URL, not the given one.
 
 ### 3.3 Request headers {#request-headers}
 
-Every request, redirect hops included, MUST be a `GET` with these headers:
+Every request, redirect hops and retries ([retries](#retries)) included, MUST be a `GET` with
+these headers and no other:
 
-| Header            | Value                                                                                 |
-| ----------------- | ------------------------------------------------------------------------------------- |
-| `User-Agent`      | `pi-dent-web-fetch/<package version> (+<package homepage>)`, both from `package.json` |
-| `Accept`          | `text/markdown, text/html;q=0.9, text/plain;q=0.8, application/pdf;q=0.7`             |
-| `Accept-Encoding` | `gzip, deflate, br`                                                                   |
+| Header            | Value                                                                                                             |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `User-Agent`      | `pi-dent-web-fetch/<package version> (+<package homepage>)`, both from `package.json`                             |
+| `Accept`          | The `accept` parameter when given, else `text/markdown, text/html;q=0.9, text/plain;q=0.8, application/pdf;q=0.7` |
+| `Accept-Encoding` | `gzip, deflate, br`                                                                                               |
 
 A revalidation ([freshness](#freshness)) also sends `If-None-Match: <etag>` when the entry's `etag` is not null, and
 `If-Modified-Since: <lastModified>` when its `lastModified` is not null, on every hop.
+
+The call's `Accept` value is not part of the cache key ([entry layout](#entry-layout)): one
+entry serves every value, and [freshness](#freshness) states when a different value forces a
+fetch.
 
 ### 3.4 Address guard {#address-guard}
 
@@ -202,7 +211,8 @@ again. A refused hop is the tool error
 
 The tool MUST NOT let the HTTP client follow redirects. A response with status 301, 302, 303, 307
 or 308 is a redirect: its `Location` is resolved against the hop's URL, and the result becomes the
-next hop, checked by [address guard](#address-guard). At most 5 redirects are followed per call.
+next hop, checked by [address guard](#address-guard). At most 5 redirects are followed per
+attempt ([retries](#retries)).
 
 | Case                                      | Tool error                                                    |
 | ----------------------------------------- | ------------------------------------------------------------- |
@@ -214,8 +224,9 @@ The final URL is the URL of the hop whose response is not a redirect.
 
 ### 3.6 Deadline, cancellation and size cap {#timeout-and-cap}
 
-A call runs these stages in this order, `resolve` and `request` once per hop; a stage the call
-does not need does not run:
+A call runs these stages in this order, `resolve` and `request` once per hop, and `retry`,
+then the stages of the fetch again, once per retry ([retries](#retries)); a stage the call does
+not need does not run:
 
 | Stage      | Work                                                                                                                       | Bound                                                                                       |
 | ---------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
@@ -223,6 +234,7 @@ does not need does not run:
 | `resolve`  | One resolution of a host ([address guard](#address-guard))                                                                 | `idle` after it started                                                                     |
 | `request`  | One hop, from the start of its connection to its response headers                                                          | `idle` after it started                                                                     |
 | `body`     | Reading the body of the last hop                                                                                           | `idle` after the last byte received from the network, or after the headers before the first |
+| `retry`    | Waiting before a retry ([retries](#retries))                                                                               | the deadline                                                                                |
 | `extract`  | [Content](#content), from character decoding to the extraction                                                             | the deadline; `reserve` before it for the worker ([extraction worker](#extraction-worker))  |
 | `write`    | Writing the entry ([writing](#writing))                                                                                    | the deadline                                                                                |
 | `reformat` | Starting the reformat, from the model's resolution to the task's start ([request and model](#reformat-model))              | the deadline                                                                                |
@@ -231,10 +243,11 @@ The deadline is the call's timeout after `execute` was called. For `action` `fet
 the `timeout` parameter in seconds, 300 s (`deadline`) when it is absent, and no other limit caps
 it. For `action` `reformat` the timeout is always `deadline`: the `timeout` parameter is then the
 task's budget ([task](#reformat-task)), and bounds no stage of the call. `idle` is 10 s. `reserve` is 2 s, or a tenth of the timeout when that is less. The
-fetch over all hops has no budget of its own: it ends at the deadline.
+fetch over all hops and attempts has no budget of its own: it ends at the deadline.
 Everything a call does before it returns belongs to a stage.
 
-A deadline, or a task's budget ([task](#reformat-task)), further away than 2147483647 ms, the
+A deadline, a task's budget ([task](#reformat-task)) or a retry wait ([retries](#retries))
+further away than 2147483647 ms, the
 longest delay a timer takes, MUST be awaited in steps of at most that length, so that it fires at
 its time and not before.
 
@@ -275,16 +288,63 @@ before the body is read. On the first byte past the cap the tool stops reading a
 
 ### 3.7 Responses {#responses}
 
-| Final status                           | Outcome                                               |
-| -------------------------------------- | ----------------------------------------------------- |
-| 200–299                                | Content per [content](#content)                       |
-| 304, to a request carrying a validator | Revalidated per [freshness](#freshness)               |
-| Any other                              | Tool error `WebFetch: HTTP <status> from <final URL>` |
+| Final status                           | Outcome                                                                      |
+| -------------------------------------- | ---------------------------------------------------------------------------- |
+| 200–299                                | Content per [content](#content)                                              |
+| 304, to a request carrying a validator | Revalidated per [freshness](#freshness)                                      |
+| 429, 502, 503, 504                     | Retried per [retries](#retries); when no retry follows, the tool error below |
+| Any other                              | Tool error `WebFetch: HTTP <status> from <final URL>`                        |
+
+A final status other than 200–299 and that 304 always fails the call: the tool MUST NOT write the
+response's body or headers to the cache entry, nor return them in a result. With an entry, the
+call serves the [stale copy](#stale-copy), whose `details.error` ([details](#details)) holds the
+error and that status.
 
 A network error (connection refused, reset, TLS failure, unknown `Content-Encoding`) is the tool
-error `WebFetch: fetching <hop URL> failed: <reason>`.
+error `WebFetch: fetching <hop URL> failed: <reason>`. Of the error and the errors reached through
+its `cause` properties, in that order, the first with a string `code` gives `<reason>` as
+`<code>: <message>`, its own message; when none has one, `<reason>` is the message of the last
+error of that chain. The code of a network or resolution error is the `code` found this way.
 
-### 3.8 Character decoding {#character-decoding}
+### 3.8 Retries {#retries}
+
+An attempt is one run of the hops of a fetch: it starts when [address guard](#address-guard)
+checks the canonical URL's host, and ends with the last hop's body or with the attempt's failure.
+A retry is a new attempt, starting again from the canonical URL, its address guard, its redirect
+count and, for a revalidation, its validators. A call makes at most 3 attempts: while it has made
+fewer, it MUST make a retry after an attempt that failed with one of:
+
+- a resolution or network error ([address guard](#address-guard), [responses](#responses)) of
+  code `ECONNRESET`, `ECONNREFUSED`, `ETIMEDOUT`, `EAI_AGAIN` or `EPIPE`;
+- the bound of the `request` stage, or that of the `body` stage before the body's first byte
+  ([deadline, cancellation and size cap](#timeout-and-cap));
+- a final status of 429, 502, 503 or 504 ([responses](#responses)).
+
+Every other failure ends the call with its error, without a retry; among them a resolution
+error of code `ENOTFOUND`, a refusal of [address guard](#address-guard), a TLS certificate
+error, a 4xx status other than 429, every error of [redirects](#redirects) and the size cap. A
+failed response's body is discarded and its connection closed.
+
+> Note (non-normative): so a body that stalls after its first byte, a resolution that passes its
+> bound and a 500 are not retried.
+
+Before retry `<n>` (1 or 2) the call waits, in the `retry` stage, `backoff` × 3^(`<n>` − 1) ×
+a random factor of at least 1 and below 1.5; `backoff` is 500 ms. When the failed response
+carried a valid `Retry-After` header ([RFC 9110], Section 10.2.3), its delay is a number of
+seconds (digits only, at most 9007199254740991), or an HTTP date in the IMF-fixdate form ([RFC 9110], Section 5.6.7)
+minus the current time, at least 0, rounded up to whole seconds; another value, the obsolete
+date forms included, is not valid and is ignored. The wait is then the larger of that delay and
+the backoff. The call MUST NOT make a retry whose wait would end at or after the deadline: it
+fails with the last attempt's error instead.
+
+When a call fails with an error of [address guard](#address-guard) to this section, the timeout
+error of `resolve`, `request`, `body` or `retry` included, the error ends in ` (<parts>)` when
+there is at least one part, the parts joined by `; ` in this order: `after <n> attempts`, when
+the call made more than one attempt, `<n>` being the attempts made; and `Retry-After <s> s`,
+when the last attempt's failed response carried a valid `Retry-After`, `<s>` being its delay in
+seconds. `WebFetch: cancelled` has no suffix.
+
+### 3.9 Character decoding {#character-decoding}
 
 The body of a text kind ([HTML pipeline](#html-pipeline), [markdown and plain-text bodies](#markdown-bodies), [data text](#data-text)) is decoded with the `charset` parameter of `Content-Type`;
 for HTML without one, with the first `<meta charset>` or `<meta http-equiv="Content-Type">`
@@ -293,7 +353,8 @@ decoder does not know is decoded as UTF-8 and adds the notice `Unknown charset <
 UTF-8.` ([text](#result-text)).
 
 The body of a stored file ([stored files](#stored-files)), a PDF ([PDF](#pdf)) included, is not decoded: it is kept as the bytes
-after content decoding ([deadline, cancellation and size cap](#timeout-and-cap)).
+after content decoding ([deadline, cancellation and size cap](#timeout-and-cap)). Neither is the
+raw file of any kind ([raw file](#raw-file)).
 
 ## 4. Cache {#cache}
 
@@ -369,11 +430,13 @@ The entry holds these files, the first three in UTF-8:
 
 - `content.md`: the served file; the output of the last reformat task that ended `done` on this
   extraction ([task](#reformat-task)), else the extraction.
-- `extracted.md`: the extraction, present only when it differs from `content.md`. An entry never
-  holds two files with the same text; where `extracted.md` is absent, `content.md` is the
+- `extracted.md`: the extraction, present only when it differs from `content.md`. `extracted.md`
+  and `content.md` never hold the same text; where `extracted.md` is absent, `content.md` is the
   extraction.
 - `meta.json`, a JSON object (below).
-- the stored file (`file.<ext>`, raw bytes) when the entry stores one ([stored files](#stored-files), [PDF](#pdf)).
+- the raw file (`file.<ext>`, the body's bytes, [raw file](#raw-file)), which for a stored file
+  ([stored files](#stored-files), [PDF](#pdf)) is the stored file; absent only in an entry of an
+  older version.
 - `reformat/<n>.json`: the chunk files of a reformat task ([task](#reformat-task)).
 
 | Field             | Type           | Value                                                                                                           |
@@ -384,15 +447,16 @@ The entry holds these files, the first three in UTF-8:
 | `fetchedAt`       | string         | Time of the last successful fetch or revalidation, ISO 8601 UTC with milliseconds (`YYYY-MM-DDTHH:mm:ss.sssZ`)  |
 | `status`          | number         | Final HTTP status of the fetch that produced the extraction                                                     |
 | `contentType`     | string         | That response's `Content-Type` value as received                                                                |
-| `etag`            | string or null | That response's `ETag`                                                                                          |
-| `lastModified`    | string or null | That response's `Last-Modified`                                                                                 |
+| `etag`            | string or null | That response's `ETag`, or a later 304's ([freshness](#freshness))                                              |
+| `lastModified`    | string or null | That response's `Last-Modified`, or a later 304's ([freshness](#freshness))                                     |
+| `accept`          | string         | The `Accept` value of that fetch's requests ([request headers](#request-headers))                               |
 | `title`           | string or null | [title](#title)                                                                                                 |
 | `bytes`           | number         | Body size per [deadline, cancellation and size cap](#timeout-and-cap)                                           |
-| `fileName`        | string or null | The stored file's name (`file.<ext>`, [stored files](#stored-files)), null when the entry stores no file        |
-| `fileBytes`       | number or null | The stored file's size in bytes, null when the entry stores no file                                             |
+| `fileName`        | string or null | The raw file's name (`file.<ext>`, [raw file](#raw-file)), null when the entry holds no raw file                |
+| `fileBytes`       | number or null | The raw file's size in bytes, equal to `bytes`; null when the entry holds no raw file                           |
 | `extractedSha256` | string         | SHA-256 of the extraction, 64 lowercase hexadecimal digits                                                      |
 | `contentSha256`   | string         | SHA-256 of `content.md`, in the same form                                                                       |
-| `fileSha256`      | string or null | SHA-256 of the stored file, in the same form, null when the entry stores no file                                |
+| `fileSha256`      | string or null | SHA-256 of the raw file, in the same form, null when the entry holds no raw file                                |
 | `plainText`       | boolean        | `true` when the extraction is the fallback of [extraction worker](#extraction-worker)                           |
 | `contentModel`    | string or null | The reformat model string of the task whose output `content.md` holds; null when `content.md` is the extraction |
 | `reformat`        | object or null | null when no reformat task has started on this extraction; else the object below, written by the last one       |
@@ -421,9 +485,10 @@ null. An object without `pid` is read with `pid` null.
 An entry exists when `meta.json` parses with every field of the stated type and each file matches
 it: the SHA-256 of `content.md` equals `contentSha256`; `extracted.md`, when present, has the
 SHA-256 `extractedSha256`, and when it is absent `contentSha256` equals `extractedSha256`; and the
-stored file, when `fileName` is set, has the SHA-256 `fileSha256`. The tool MUST check this each
+raw file, when `fileName` is set, has the SHA-256 `fileSha256`. The tool MUST check this each
 time it reads an entry. In an entry written by an older version, `fileName` and `fileBytes` can
-both be absent, `plainText` can be absent and is read as `false`, `contentModel` can be absent and
+both be absent, `accept` can be absent and is read as the default of
+[request headers](#request-headers), `plainText` can be absent and is read as `false`, `contentModel` can be absent and
 is read as `reformat.model` when `extracted.md` is present, else as null, and `contentSha256` and
 `fileSha256` can be absent: a file whose hash is absent is only required to exist, and `content.md`
 is compared with `extractedSha256` when `extracted.md` is absent. A file in the entry directory
@@ -434,7 +499,7 @@ Otherwise the tool MUST treat the entry as absent, fetch, replace every file, an
 ### 4.3 Writing {#writing}
 
 Each file MUST be written to a temporary file in its directory whose name starts with `.`
-and ends in `.tmp`, then renamed onto its final name, in the order `file.<ext>` when stored,
+and ends in `.tmp`, then renamed onto its final name, in the order the raw file `file.<ext>`,
 `extracted.md`, `content.md`, `meta.json`; a file whose content does not change is not rewritten.
 `meta.json` is renamed last and holds the hashes of the files renamed before it
 ([entry layout](#entry-layout)).
@@ -442,11 +507,12 @@ and ends in `.tmp`, then renamed onto its final name, in the order `file.<ext>` 
 and a present `extracted.md` is removed, after `meta.json` is written, when it would equal
 `content.md`; an entry written by an older version loses its duplicate `extracted.md` the next
 time the tool writes it.
-The stored file is written as bytes, the others as UTF-8 text. A reader never sees a partly
+The raw file is written as bytes, the others as UTF-8 text. A reader never sees a partly
 written file.
 
 Every read and write of an entry holds its lock ([entry lock](#entry-lock)). Each `meta.json`
-write starts from the latest one, so a revalidation and a task lose none of each other's fields.
+write starts from the latest one, so a revalidation and a task lose none of each other's fields, and a 304's write first checks, in
+the same hold, that the entry is still the one it revalidates ([freshness](#freshness)).
 After it takes the lock and before its first temporary file, a call's write removes every file of
 the entry directory and of its `reformat` directory whose name starts with `.` and ends in `.tmp`,
 which a writer ended mid-write left behind; a removal that fails adds the notice
@@ -470,20 +536,34 @@ its temporary files. A write cut by its signal ([deadline, cancellation and size
 starts no further rename and removes its temporary files. A failed or cut write that renamed a
 file the old `meta.json` describes leaves that `meta.json` beside a newer file, so the entry no
 longer exists ([entry layout](#entry-layout)) and the next call replaces it. When it renamed only
-a stored file of another name, the entry stays valid, and the next write removes that file.
+a raw file of another name, the entry stays valid, and the next write removes that file.
 
 ### 4.4 Freshness {#freshness}
 
-An entry's age is the current time minus `fetchedAt`. With `refresh` not `true`:
+An entry's age is the current time minus `fetchedAt`. With `refresh` not `true`, for an entry
+that holds a raw file ([raw file](#raw-file)) and whose `accept` equals the call's `Accept` value
+([request headers](#request-headers)):
 
 - An entry younger than `maxAgeHours` hours (strictly) is a fresh entry: it is served with status
   `cached`, and the call MUST make no resolution and no request.
 - Any other entry is revalidated: the request carries the validators of [request headers](#request-headers). A 304 rewrites
-  `meta.json` with only `fetchedAt` changed, and the entry is served with status `revalidated`. A
-  200–299 response replaces the entry, with status `fetched`.
+  `meta.json` with `fetchedAt` changed, and `etag` and `lastModified` each replaced by the 304's
+  `ETag` and `Last-Modified` when it carries that header, and nothing else changed; the entry is
+  served with status `revalidated`. A 200–299 response replaces the entry, with status `fetched`.
+  When, in the hold of the entry's lock that covers the 304's write ([writing](#writing),
+  [entry lock](#entry-lock)), `meta.json` no longer has the
+  `fetchedAt`, `contentSha256` and `fileSha256` the `cache` stage read, another write replaced
+  the entry: the call writes nothing and serves the entry it now finds, unchanged, with status
+  `cached`; when it finds no entry, the write fails with the reason
+  `the entry changed during revalidation`.
+- With `maxAgeHours` 0 no such entry is fresh: every such call revalidates, with a conditional
+  request when the entry has a validator, else with a request without one, whose 200–299
+  response replaces the entry.
 
-With `refresh` `true`, the request carries no validator and its response replaces the entry. A call
-with no entry fetches without validators. A replaced or new entry is served with status `fetched`.
+With `refresh` `true`, the request carries no validator and its response replaces the entry. A
+call with no entry, with an entry holding no raw file, or with an entry whose `accept` differs
+from the call's `Accept` value fetches as with `refresh` `true`. A replaced or new entry is served
+with status `fetched`.
 
 ### 4.5 Stale copy {#stale-copy}
 
@@ -591,7 +671,8 @@ The media type is the `Content-Type` value before any `;`, trimmed and lowercase
 | Any other                                                | A stored file ([stored files](#stored-files))                                       |
 | No `Content-Type`, or one without a media type           | Tool error                                                                          |
 
-A body with no media type is the tool error `WebFetch: no media type from <final URL>`.
+A body with no media type is the tool error `WebFetch: no media type from <final URL>`. Whatever
+its handling, a body with a media type is also stored as the raw file ([raw file](#raw-file)).
 
 > Note (non-normative): the `+xml` suffix is deliberately not data text, so that SVG and other
 > XML-based images are stored as files ([stored files](#stored-files)); the XML-based data types are listed one by one.
@@ -704,7 +785,7 @@ no sections are removed. The result previews it like any text.
 ### 5.8 Stored files {#stored-files}
 
 A body whose handling is a stored file ([content types](#content-types)) is saved into the cache entry unchanged, as the bytes
-after content decoding ([deadline, cancellation and size cap](#timeout-and-cap)). The name is `file.<ext>`. The extension is the value the fixed map
+after content decoding ([deadline, cancellation and size cap](#timeout-and-cap)): it is the raw file ([raw file](#raw-file)). The name is `file.<ext>`. The extension is the value the fixed map
 below gives for the media type; else the final URL's path extension, the run of 1 to 8 ASCII
 letters and digits after the last `.` of the last path segment, lowercased, when there is one; else
 `bin`.
@@ -725,8 +806,9 @@ letters and digits after the last `.` of the last path segment, lowercased, when
 
 The stored name MUST NOT depend on a server-supplied filename: a `Content-Disposition` value and
 the URL's file name beyond its extension are never used for the path and never reach `meta.json`
-or the result. `meta.json` records the stored name in `fileName` and its size in bytes in
-`fileBytes`; `bytes` ([deadline, cancellation and size cap](#timeout-and-cap)) and `fileBytes` are then equal. The body never enters the model
+or the result. An entry stores a file when the media type of its `contentType` has the handling
+of a stored file ([content types](#content-types)); its raw file ([raw file](#raw-file)) is then
+the stored file, and `fileName` and `fileBytes` of `meta.json` name it. The body never enters the model
 context: the result names the file, its media type, its size and the status ([text](#result-text)). The notice of
 [title](#title) for an empty extraction is not added for a stored file: the result's `File:` lines
 say where the body went, and [PDF](#pdf) states the notices of a PDF.
@@ -876,6 +958,35 @@ length, in this order:
 
 The fallback applies no rule of [hidden elements](#hidden-elements) ([known limits](#known-limits)).
 
+### 5.11 Raw file {#raw-file}
+
+Every fetch that writes the entry ([writing](#writing)) MUST store the body in it as the raw file
+`file.<ext>`: the bytes after content decoding
+([deadline, cancellation and size cap](#timeout-and-cap)), with no character decoding, text
+cleaning or sanitizing, whatever the kind. For a text kind, `<ext>` is the value the media type
+gives in this map; for any other kind the raw file is the stored file, named per
+[stored files](#stored-files):
+
+| Media type                                  | `<ext>` |
+| ------------------------------------------- | ------- |
+| `text/html`                                 | `html`  |
+| `application/xhtml+xml`                     | `xhtml` |
+| `text/markdown`, `text/x-markdown`          | `md`    |
+| `text/plain`                                | `txt`   |
+| `text/csv`                                  | `csv`   |
+| `application/json`, any type ending `+json` | `json`  |
+| `text/xml`, `application/xml`               | `xml`   |
+| `application/rss+xml`                       | `rss`   |
+| `application/atom+xml`                      | `atom`  |
+
+The raw file of a text kind is not sanitized, so the result's text part neither names nor
+previews it ([text](#result-text)): only `details.rawPath` ([details](#details)) gives its path,
+and its extraction is `content.md`. A 304 leaves the raw file unchanged
+([freshness](#freshness)).
+
+> Note (non-normative): a script reads the raw file to parse a feed or a JSON document exactly as
+> served; `content.md` of data text is text-cleaned and can differ from it.
+
 ## 6. Sanitizer {#sanitizer}
 
 The sanitizer removes what a human reader of the rendered page would not see, so it cannot reach
@@ -1010,14 +1121,15 @@ requests, and the start of a standalone task. When a check
 fails, the tool MUST serve the entry as [cache](#cache) left it, start no task, and add the notice
 `Reformat skipped: <reason>.`, with the first reason that applies, in this order:
 
-| Case                                           | `<reason>`                                                    |
-| ---------------------------------------------- | ------------------------------------------------------------- |
-| The call serves the stale copy after a timeout | `the fetch timed out`                                         |
-| `web.reformatModel` absent                     | `no reformat model is configured (web.reformatModel)`         |
-| Parsing or resolution fails                    | `reformat model <string> cannot be resolved: <error message>` |
-| `hasConfiguredAuth` is false for the model     | `reformat model <string> has no configured auth`              |
-| The extraction is empty                        | `the page has no text`                                        |
-| The stage passes the deadline                  | `timed out in reformat after <seconds> s`                     |
+| Case                                                                          | `<reason>`                                                    |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| The call serves the stale copy after a timeout                                | `the fetch timed out`                                         |
+| The entry's media type is data text ([data text](#data-text)) or `text/plain` | `<media type> bodies are not reformatted`                     |
+| `web.reformatModel` absent                                                    | `no reformat model is configured (web.reformatModel)`         |
+| Parsing or resolution fails                                                   | `reformat model <string> cannot be resolved: <error message>` |
+| `hasConfiguredAuth` is false for the model                                    | `reformat model <string> has no configured auth`              |
+| The extraction is empty                                                       | `the page has no text`                                        |
+| The stage passes the deadline                                                 | `timed out in reformat after <seconds> s`                     |
 
 In the first case the stage does not run.
 
@@ -1488,6 +1600,7 @@ Extracted: <display path of extracted.md>
 Title: <title, or (none)>
 URL: <final URL>
 Fetched at: <fetchedAt>
+Attempts: <attempts>
 Length: <length of content.md> characters
 Extraction: fallback (the full extraction timed out; refresh to retry)
 Reformat: <reformat state>
@@ -1500,7 +1613,9 @@ Timings: <timings>
 
 The `Path:` line is present only when `content.md` is under cwd ([location](#cache-location)). The `Extracted:` line is present only when the entry holds `extracted.md`. The `File:`, `Absolute
 file:` and `File type:` lines are present only when the entry stores a file ([stored files](#stored-files)); `File:` gives
-the display path ([location](#cache-location)), so it is absolute when the file is outside cwd. The `Extraction:` line is present
+the display path ([location](#cache-location)), so it is absolute when the file is outside cwd.
+No line names the raw file of a text kind ([raw file](#raw-file)). The `Attempts:` line
+is present only when `attempts` ([details](#details)) is above 1. The `Extraction:` line is present
 only when the entry's `plainText` is `true`.
 
 `<status>` is `fetched`, `cached`, `revalidated` or `stale`. For a call that started or joined a
@@ -1532,14 +1647,47 @@ sentence the tool adds to state a fallback or a recovered problem.
 
 `details` is an object with `status`, `path` and `extractedPath` (the display paths of
 `content.md` and of the file holding the extraction, `extracted.md` or else `content.md`,
-[location](#cache-location)), `absolutePath`, `cacheDir` (the absolute cache directory),
-`url`, `canonicalUrl`, `finalUrl`, `title` (string or null), `fetchedAt`, `length` (number),
+[location](#cache-location)), `absolutePath` and `contentPath` (both the absolute path of
+`content.md`), `cacheDir` (the absolute cache directory), `url` (the final URL), `finalUrl` (the
+same value), `requestedUrl` (the `url` parameter as given),
+`canonicalUrl`, `title` (string or null), `fetchedAt` (the served entry's, so on `stale` the
+time of the copy served), `length` (number),
 `previewLength` (number), `reformat` (the entry's `reformat`, [entry layout](#entry-layout)), `metaPath` (the display path of
 `meta.json`), `plainText` and `contentModel` (the entry's), `task` (null, or for a call that started or joined a task an object with `taskId`, a string, null standalone, and `joined`, a boolean), `timings` (an object with one number of milliseconds per name of the `Timings:`
 line), `notices` (array of
 the notice strings) and `file`, null when the entry stores no file, else an object with `path` and
 `absolutePath` (the stored file's display and absolute paths), `contentType` (the value as
 received) and `bytes` (its size, `fileBytes` of [entry layout](#entry-layout)).
+
+`details` also has, whatever the status:
+
+| Field          | Type           | Value                                                                                 |
+| -------------- | -------------- | ------------------------------------------------------------------------------------- |
+| `rawPath`      | string or null | Absolute path of the raw file ([raw file](#raw-file)); null when the entry holds none |
+| `contentType`  | string         | The entry's `contentType`: the `Content-Type` value received with the stored body     |
+| `etag`         | string or null | The entry's `etag`                                                                    |
+| `lastModified` | string or null | The entry's `lastModified`                                                            |
+| `httpStatus`   | number or null | Below                                                                                 |
+| `attempts`     | number         | The attempts this call started ([retries](#retries)); 0 when it started none          |
+| `error`        | object or null | On `stale`, the failure (below); null for every other status                          |
+
+`rawPath`, `contentType`, `etag` and `lastModified` come from the served entry, so for `cached`,
+`revalidated` and `stale` `rawPath` names the body stored by the fetch that produced the entry.
+`httpStatus` is, for `fetched` and `revalidated`, the status of the last attempt's final
+response (the response that is not a redirect), a 304 included; for `cached`, null; on `stale`,
+the status of the last attempt's final response when that status failed the call
+([responses](#responses)), else null.
+
+`error` has `message`, the text of the tool error the call would have failed with without the
+stale copy, the notice of [stale copy](#stale-copy) quoting the same text; `code`, the code of
+the network or resolution error that failed the last attempt ([responses](#responses)), else
+null; `httpStatus`, equal to `details.httpStatus`; `attempts`, equal to `details.attempts`; and
+`retryAfter`, the delay in seconds of the `Retry-After` of the last attempt's failed response
+when valid ([retries](#retries)), else null.
+
+> Note (non-normative): `url` held the `url` parameter as given before version 0.5.0; it now
+> holds the final URL, and the given URL moved to `requestedUrl`. A poller treats status `stale`
+> as a failed poll: its `error` says why, and its files are those of the last good fetch.
 
 ### 9.3 Rendering {#rendering}
 
@@ -1552,7 +1700,11 @@ result's text.
 When the update callback is present, the tool MUST call it each time a stage of
 [deadline, cancellation and size cap](#timeout-and-cap) starts, with the text `WebFetch: <stage>`
 and `details` `{ "stage": <stage>, "elapsedMs": <ms> }`, `<ms>` being the whole milliseconds since
-`execute` was called. A reformat task reports its progress to its task row instead
+`execute` was called. For the `retry` stage ([retries](#retries)) the text is instead
+`WebFetch: retry <n> of <max> in <seconds> s (<cause>)` and `details` also has `retry` (`<n>`)
+and `cause`: `<max>` is the most attempts of [retries](#retries) minus 1, `<seconds>` is the
+wait rounded to one decimal place, and `<cause>` is `HTTP <status>`,
+the error's code, or `timed out in <stage>`. A reformat task reports its progress to its task row instead
 ([progress and settlement](#reformat-progress)).
 
 ## 10. Tests {#tests}
@@ -1628,7 +1780,7 @@ under 5 s each, and cover:
   before the URL checks, `reformat` winning when both are given;
 
 - the deadline invariant: for each stage of [deadline, cancellation and size cap](#timeout-and-cap), a call with `stall` set to it
-  settles within `deadline` plus 1000 ms: for `extract` with no entry, with the fallback and its
+  settles within `deadline` plus 1000 ms (`retry` reached through a 503): for `extract` with no entry, with the fallback and its
   notice; for `reformat`, with the entry and the `Reformat skipped` notice of a timeout, and no
   task, whatever the `timeout` parameter; for `cache` and `write`, and for the others when no entry exists, with the timeout error
   naming that stage; else with status `stale` and the `Refetch failed` notice;
@@ -1739,6 +1891,38 @@ for that. They MUST cover:
   line; a `reformat` call after it emits `cancel` with the replaced cause text, then `register`,
   and adds its notice.
 
+Raw file and details tests MUST cover: an RSS, an Atom, a JSON, a plain-text and an HTML body,
+each gzip-encoded and in a non-UTF-8 charset, whose raw file holds the served bytes after
+content decoding, with the extension of [raw file](#raw-file), hashed in `fileSha256`, and
+named by no line of the text part; an HTML entry with no `File:` line and `details.file` null;
+each field of [details](#details) for `fetched`, `cached`, `revalidated` (`httpStatus` 304,
+`rawPath` of the first fetch, and the 304's new `ETag` in `etag`) and `stale`: after a 503 then a
+connection reset (`httpStatus` null, `error.code` `ECONNRESET`, `attempts` 2), after a 404
+(`httpStatus` and `error.httpStatus` 404), after a 200 past the size cap (`httpStatus` null), and
+after a 429 with `Retry-After: 3600` (`error.retryAfter` 3600, the message's
+`Retry-After 3600 s`); `attempts` 1 after an unknown host; an entry of an older version
+with `fileName` null, fetched without validators though fresh; `maxAgeHours` 0 revalidating
+every call, with and without a validator; a 304 arriving after a concurrent 200 replaced the
+entry, served `cached` with the newer entry unchanged; `accept` sent as the header on every hop and retry, an
+`accept` differing from the entry's fetched without validators though fresh, and each refused
+`accept` (empty, 257 characters, CR, LF) with its tool error; a 404 and a 500 failing with no
+entry written, and serving the stale copy over an entry; and the reformat skip notice for data
+text and `text/plain`.
+
+Retry tests MUST set `backoff` through the seam and cover: a 503, then a 200, served `fetched`
+with `attempts` 2, the `Attempts:` line and one retry progress update; three 503s failing with
+`WebFetch: HTTP 503 from <final URL> (after 3 attempts)`; a 429 with `Retry-After: 1` waiting at
+least 1 s, one with an IMF-fixdate, one with an asctime date ignored, one with a number of
+seconds above 9007199254740991 ignored, and one whose
+`Retry-After` ends past the deadline failing after one attempt; a wait above 2147483647 ms,
+under a faked clock, not ended early; a
+connection reset, then a 200; a hop that sends no headers past `request`, then a 200; a hop that
+sends its headers and no body byte past `body`, then a 200; a failed response's connection
+closed before the server sends its body; a redirect
+followed by a 503, retried from the canonical URL; a 404, a 500, a refused address and an
+unknown host, each failing after one attempt; a network error's text carrying its code, never
+`fetch failed` alone; and the abort signal during the wait ending with `WebFetch: cancelled`.
+
 A manifest test MUST stage `package.json`, `index.ts` and `lib/` into a temporary folder whose
 `node_modules` holds symlinks to the packages of `dependencies` only, load the staged entry
 module through `discoverAndLoadExtensions`, and assert one extension and no load error; the same
@@ -1771,8 +1955,8 @@ thread then takes after `lockLease`.
 ## 11. Normative references {#normative-references}
 
 - [WHATWG URL] URL Living Standard: URL parsing, serialisation and the host parser.
-- [RFC 9110] HTTP Semantics: Sections 13.1.1 (`If-None-Match`) and 13.1.3 (`If-Modified-Since`),
-  15.4 (redirect status codes).
+- [RFC 9110] HTTP Semantics: Sections 5.6.7 (IMF-fixdate), 10.2.3 (`Retry-After`), 13.1.1
+  (`If-None-Match`) and 13.1.3 (`If-Modified-Since`), 15.4 (redirect status codes).
 - [RFC 6890] Special-Purpose IP Address Registries: the ranges of [address guard](#address-guard).
 - [Unicode] The Unicode Standard: general categories Cc and Cf, and the White_Space property.
 - [ISO 32000-2] PDF Reference, ISO 32000-2: the text rendering modes (9.3.1), the text matrices
@@ -1873,6 +2057,14 @@ thread then takes after `lockLease`.
   the PDF's text ([PDF](#pdf)) instead of moving the work to the thread of `execute`. A worker
   entry recorded as unavailable stays so until the process ends; a cause not recorded makes each
   call try a worker first, so a host where workers keep failing that way starts one per call.
+- One entry serves every `accept` value: calls for one URL with different values replace each
+  other's entry, and a stale copy can hold the representation of another value.
+- The default `Accept` names no JSON or XML type; a server that negotiates strictly can answer a
+  feed URL with 406 unless the call passes `accept`.
+- The raw file of an HTML or Markdown body holds the text the sanitizer removes; a model that
+  reads it from the cache directory sees that text.
+- An entry this version writes for a text kind has `fileName` set; an older version sharing the
+  cache directory reads it as a stored file, and shows its `File:` lines and `details.file`.
 - The refusal of [location](#cache-location) compares resolved paths as text: a symbolic link to cwd, the home
   folder or the root, or a path differing only in letter case on a case-insensitive file system, is
   not refused.

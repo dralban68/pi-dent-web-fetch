@@ -295,11 +295,14 @@ test("3.7 an HTTP error status is a tool error", async (t) => {
   });
 });
 
-test("3.7 a network failure names the hop", async (t) => {
+// specs/web-fetch.md#responses: the reason is `<code>: <message>`, never `fetch failed` alone.
+test("3.7 a network failure names the hop and its code", async (t) => {
   const server = await startServer(t);
   server.route("/drop", (req) => req.socket.destroy());
-  await assert.rejects(call(await tempDir(t), { url: `${server.origin}/drop` }), (error: Error) =>
-    error.message.startsWith(`WebFetch: fetching ${server.origin}/drop failed: `),
+  await assert.rejects(
+    call(await tempDir(t), { url: `${server.origin}/drop` }, { limits: { backoff: 1 } }),
+    (error: Error) =>
+      error.message.startsWith(`WebFetch: fetching ${server.origin}/drop failed: ECONNRESET: `),
   );
 });
 
