@@ -81,16 +81,46 @@ const ENTRY = new URL("./extract-worker.mjs", import.meta.url);
 export const noticeInThread = (reason: string): string =>
   `Extraction ran in the tool's thread: workers are unavailable (${reason}); a slow page can delay the session.`;
 
-/** The entries found unavailable, with the reason, for the rest of the process (specs/web-fetch.md#extraction-worker). */
+/**
+ * The entries found unavailable for a cause that cannot change within the process, with the
+ * reason (specs/web-fetch.md#extraction-worker).
+ */
 const unavailableEntries = new Map<string, string>();
+
+/** The codes of an error before `ready` that no later start can avoid (specs/web-fetch.md#extraction-worker). */
+const LASTING_CODES = new Set([
+  "ERR_MODULE_NOT_FOUND",
+  "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING",
+  "ERR_UNKNOWN_FILE_EXTENSION",
+  "ERR_WORKER_PATH",
+  "ERR_WORKER_INVALID_EXEC_ARGV",
+  "ERR_INVALID_ARG_VALUE",
+]);
+
+function lasting(error: unknown): boolean {
+  if (error instanceof SyntaxError) return true;
+  if (typeof error !== "object" || error === null || !("code" in error)) return false;
+  return typeof error.code === "string" && LASTING_CODES.has(error.code);
+}
 
 export interface WorkerHandlers {
   /** A message the worker posted after `ready`. */
   readonly message: (message: unknown) => void;
   /** The worker emitted an error or exited after `ready`. */
   readonly failed: (reason: string) => void;
-  /** The worker emitted an error or exited before `ready`: its entry is now unavailable. */
+  /** The worker emitted an error, exited or posted another message before `ready`; it is stopped. */
   readonly unavailable: (reason: string) => void;
+}
+
+/** The `workerData` of an extraction or fallback worker: what its entry loads before `ready`. */
+export interface WorkerData {
+  readonly preload?: "extract";
+}
+
+/** What a worker is started with besides its entry. */
+export interface WorkerStartOptions {
+  /** The worker's `workerData`. */
+  readonly workerData?: unknown;
 }
 
 /** A started worker and the stop that terminates it without counting as a failure; or why none started. */
@@ -103,22 +133,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Starts a worker from `entry` (specs/web-fetch.md#extraction-worker). An entry found unavailable
- * earlier in the process starts nothing, and neither does one whose construction throws; one that
- * emits an error or exits before it posts `{ type: "ready" }` calls `unavailable`. Each records the
- * entry as unavailable. `name` names the worker in the reason of an exit after `ready`.
+ * Starts a worker from `entry` (specs/web-fetch.md#extraction-worker). An entry recorded as
+ * unavailable earlier in the process starts nothing, and neither does one whose construction
+ * throws; one that emits an error, exits or posts another message before it posts
+ * `{ type: "ready" }` calls `unavailable`. A construction that throws and an error of a lasting
+ * cause record the entry as unavailable for the process. `name` names the worker in the reason of
+ * an exit after `ready`.
  */
 export function startWorker(
   entry: WorkerEntry,
   name: string,
   handlers: WorkerHandlers,
+  options: WorkerStartOptions = {},
 ): WorkerStart {
   const key = String(entry);
   const known = unavailableEntries.get(key);
   if (known !== undefined) return { unavailable: known };
   let worker: Worker;
   try {
-    worker = new Worker(entry);
+    worker = new Worker(entry, { workerData: options.workerData });
   } catch (error) {
     const reason = errorMessage(error);
     unavailableEntries.set(key, reason);
@@ -127,22 +160,25 @@ export function startWorker(
   let ready = false;
   // Set once the host stops the worker or it failed: later events are of no interest.
   let over = false;
-  const end = (reason: string): void => {
+  const end = (reason: string, record = false): void => {
     if (over) return;
     over = true;
     if (ready) {
       handlers.failed(reason);
       return;
     }
-    unavailableEntries.set(key, reason);
+    if (record) unavailableEntries.set(key, reason);
+    // A worker that posted another message before `ready` may still run.
+    void worker.terminate();
     handlers.unavailable(reason);
   };
   worker.on("message", (message: unknown) => {
     if (over) return;
-    if (!ready && isRecord(message) && message.type === "ready") ready = true;
-    else handlers.message(message);
+    if (ready) handlers.message(message);
+    else if (isRecord(message) && message.type === "ready") ready = true;
+    else end("the worker sent a message before it was ready");
   });
-  worker.on("error", (error: unknown) => end(errorMessage(error)));
+  worker.on("error", (error: unknown) => end(errorMessage(error), lasting(error)));
   worker.on("exit", (code: number) =>
     end(
       ready
@@ -213,6 +249,7 @@ export function runInWorker<T>(
   request: object,
   options: ExtractWorkerOptions,
   readDone: (message: WorkerMessage) => T | undefined,
+  workerData?: WorkerData,
 ): Promise<WorkerSettled<T>> {
   if (!(options.timeoutMs >= 0)) {
     return Promise.reject(new RangeError("timeoutMs must be a number of 0 or more"));
@@ -237,21 +274,26 @@ export function runInWorker<T>(
     const onAbort = (): void => finish(() => resolve({ outcome: "aborted" }));
     const failed = (message: string): void => finish(() => reject(new Error(message)));
 
-    const started = startWorker(options.entry ?? ENTRY, "extraction worker", {
-      message(message) {
-        if (!isWorkerMessage(message)) {
-          failed("the extraction worker sent an unknown message");
-        } else if (message.type === "error") {
-          failed(typeof message.message === "string" ? message.message : "the extraction failed");
-        } else {
-          const value = readDone(message);
-          if (value === undefined) failed("the extraction worker sent a malformed result");
-          else finish(() => resolve({ outcome: "done", value }));
-        }
+    const started = startWorker(
+      options.entry ?? ENTRY,
+      "extraction worker",
+      {
+        message(message) {
+          if (!isWorkerMessage(message)) {
+            failed("the extraction worker sent an unknown message");
+          } else if (message.type === "error") {
+            failed(typeof message.message === "string" ? message.message : "the extraction failed");
+          } else {
+            const value = readDone(message);
+            if (value === undefined) failed("the extraction worker sent a malformed result");
+            else finish(() => resolve({ outcome: "done", value }));
+          }
+        },
+        failed,
+        unavailable: (reason) => finish(() => resolve({ outcome: "unavailable", reason })),
       },
-      failed,
-      unavailable: (reason) => finish(() => resolve({ outcome: "unavailable", reason })),
-    });
+      { workerData },
+    );
     if ("unavailable" in started) {
       resolve({ outcome: "unavailable", reason: started.unavailable });
       return;
@@ -277,8 +319,13 @@ export async function extractInWorker(
   request: ExtractRequest,
   options: ExtractWorkerOptions,
 ): Promise<WorkerExtraction> {
-  const settled = await runInWorker({ type: "extract", ...request }, options, (message) =>
-    message.type === "done" && isExtracted(message.extracted) ? message.extracted : undefined,
+  // The extraction worker loads the extraction's modules before `ready`; a fallback worker does not.
+  const settled = await runInWorker(
+    { type: "extract", ...request },
+    options,
+    (message) =>
+      message.type === "done" && isExtracted(message.extracted) ? message.extracted : undefined,
+    { preload: "extract" },
   );
   if (settled.outcome === "unavailable") {
     return { outcome: "done", extracted: await extractBody(request), unavailable: settled.reason };

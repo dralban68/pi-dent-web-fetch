@@ -9,12 +9,13 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Worker } from "node:worker_threads";
+import { Worker, type WorkerOptions } from "node:worker_threads";
 
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { extract } from "../lib/extract.ts";
@@ -105,11 +106,11 @@ function installedCopy(t: TestContext): string {
 }
 
 /**
- * Starts a worker from `entry` as the tool does, with no options; `read` gives its messages in
+ * Starts a worker from `entry` with `options`, as the tool does; `read` gives its messages in
  * order, and rejects once the worker failed with none left.
  */
-function startEntry(t: TestContext, entry: string) {
-  const worker = new Worker(pathToFileURL(entry));
+function startEntry(t: TestContext, entry: string, options: WorkerOptions = {}) {
+  const worker = new Worker(pathToFileURL(entry), options);
   t.after(() => void worker.terminate());
   const messages: unknown[] = [];
   let failure: unknown;
@@ -144,7 +145,10 @@ test("5.10 the extraction worker entry starts and extracts when installed under 
   // The worker loads its entry from the installed package, where Node refuses to strip types
   // under node_modules.
   const installed = installedCopy(t);
-  const { worker, read } = startEntry(t, join(installed, "lib", "extract-worker.mjs"));
+  // The extraction worker's options: it loads the HTML pipeline before `ready`.
+  const { worker, read } = startEntry(t, join(installed, "lib", "extract-worker.mjs"), {
+    workerData: { preload: "extract" },
+  });
   const page = `<!doctype html><html><head><title>Hi</title></head><body><article><h1>Hi</h1><p>${"Some body text. ".repeat(20)}</p></article></body></html>`;
   // HTML, so the extraction's lazily imported modules (linkedom, Readability) load from the install.
   worker.postMessage({
@@ -181,4 +185,57 @@ test("5.9 the PDF worker entry starts and extracts a PDF when installed under no
     "The quick brown fox",
   );
   assert.deepEqual(await read(), { type: "done", total: 1 });
+});
+
+/** Replaces the package `name` of an installed copy's `node_modules` by one that throws when loaded. */
+function breakPackage(installed: string, name: string): void {
+  const target = join(installed, "..", name);
+  rmSync(target, { recursive: true, force: true });
+  mkdirSync(target, { recursive: true });
+  writeFileSync(
+    join(target, "package.json"),
+    JSON.stringify({ name, type: "module", exports: "./index.js", main: "./index.js" }),
+  );
+  writeFileSync(join(target, "index.js"), `throw new Error("${name} does not load here");\n`);
+}
+
+/** The first event of a worker: a message, an error, or its exit. */
+function firstEvent(worker: Worker): Promise<{ readonly event: string; readonly value: unknown }> {
+  return new Promise((resolve) => {
+    worker.once("message", (value: unknown) => resolve({ event: "message", value }));
+    worker.once("error", (value: unknown) => resolve({ event: "error", value }));
+    worker.once("exit", (value: unknown) => resolve({ event: "exit", value }));
+  });
+}
+
+// specs/web-fetch.md#extraction-worker, specs/web-fetch.md#package
+test("5.9 a PDF worker whose PDF.js does not load emits an error before any message, under --unhandled-rejections=warn", async (t) => {
+  const installed = installedCopy(t);
+  breakPackage(installed, "unpdf");
+  const worker = new Worker(pathToFileURL(join(installed, "lib", "pdf-worker.mjs")), {
+    execArgv: ["--unhandled-rejections=warn"],
+  });
+  t.after(() => void worker.terminate());
+  const first = firstEvent(worker);
+  // A request already queued: an entry taking requests before PDF.js loaded would answer it.
+  worker.postMessage({ bytes: buildPdf([""]), pageLimit: 100 });
+  const { event, value } = await first;
+  assert.equal(event, "error", `the first event is ${event}: ${JSON.stringify(value)}`);
+  assert.match(String(value), /unpdf does not load here/);
+});
+
+// specs/web-fetch.md#extraction-worker, specs/web-fetch.md#package
+test("5.10 an extraction worker whose HTML pipeline does not load emits an error before any message", async (t) => {
+  const installed = installedCopy(t);
+  breakPackage(installed, "linkedom");
+  const entry = pathToFileURL(join(installed, "lib", "extract-worker.mjs"));
+  const extraction = new Worker(entry, { workerData: { preload: "extract" } });
+  t.after(() => void extraction.terminate());
+  const { event, value } = await firstEvent(extraction);
+  assert.equal(event, "error", `the first event is ${event}: ${JSON.stringify(value)}`);
+  assert.match(String(value), /linkedom does not load here/);
+  // A fallback worker needs no HTML pipeline and still starts.
+  const fallback = new Worker(entry);
+  t.after(() => void fallback.terminate());
+  assert.deepEqual(await firstEvent(fallback), { event: "message", value: { type: "ready" } });
 });

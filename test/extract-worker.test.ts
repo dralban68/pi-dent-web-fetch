@@ -1,13 +1,14 @@
 /** Extraction in a worker thread (specs/web-fetch.md#extraction-worker). */
 
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 
 import { extract } from "../lib/extract.ts";
 import {
   extractInWorker,
   fallbackInWorker,
+  startWorker,
   type ExtractRequest,
   type FallbackRequest,
 } from "../lib/extract-worker.ts";
@@ -190,12 +191,22 @@ test("5.10 an already aborted signal settles the fallback as aborted without a w
 });
 
 // specs/web-fetch.md#extraction-worker: a worker the tool stops before it is ready is not unavailable.
-test("5.10 a worker stopped at its bound before ready leaves its entry available", async () => {
-  const stopped = await extractInWorker(requestOf("html", article), { timeoutMs: 0 });
-  assert.deepEqual(stopped, { outcome: "timeout" });
-  // The stopped worker's exit reaches the host after the call settled; the next call starts after
-  // it, so an exit counted as a failure would make that call run in this thread.
-  await delay(300);
-  const result = await extractInWorker(requestOf("html", article), { timeoutMs: 20_000 });
-  assert.deepEqual(result, { outcome: "done", extracted: extract("html", article, URL_PAGE) });
+test("5.10 a worker the tool stops before ready reports nothing and its entry starts again", async () => {
+  const entry = new URL("../lib/extract-worker.mjs", import.meta.url);
+  const reported: string[] = [];
+  const handlers = {
+    message: () => reported.push("message"),
+    failed: (reason: string) => reported.push(`failed: ${reason}`),
+    unavailable: (reason: string) => reported.push(`unavailable: ${reason}`),
+  };
+  const first = startWorker(entry, "extraction worker", handlers);
+  assert.ok("worker" in first, "the first worker starts");
+  first.stop();
+  await once(first.worker, "exit");
+  assert.deepEqual(reported, []);
+  const second = startWorker(entry, "extraction worker", handlers);
+  assert.ok("worker" in second, "a worker starts from the entry again");
+  second.stop();
+  await once(second.worker, "exit");
+  assert.deepEqual(reported, []);
 });

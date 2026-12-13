@@ -1,12 +1,12 @@
 /**
- * The extraction worker's entry (specs/web-fetch.md#extraction-worker): posts `ready` once loaded,
- * then decodes a body and runs either the extraction or, for a worker stopped at its bound, its
- * fallback, for each request the host posts; it posts back its result or the reason it threw.
- * Loaded through jiti by `extract-worker.mjs`, the worker thread `extract-worker.ts` starts; the
- * host stops the thread at its bound.
+ * The extraction worker's entry (specs/web-fetch.md#extraction-worker): loads the modules of its
+ * work, posts `ready`, then decodes a body and runs either the extraction or, for a worker stopped
+ * at its bound, its fallback, for each request the host posts; it posts back its result or the
+ * reason it threw. Loaded through jiti by `extract-worker.mjs`, the worker thread
+ * `extract-worker.ts` starts; the host stops the thread at its bound.
  */
 
-import { parentPort } from "node:worker_threads";
+import { parentPort, workerData } from "node:worker_threads";
 
 import type { ContentKind } from "./decode.ts";
 import { errorMessage } from "./errors.ts";
@@ -32,6 +32,17 @@ type WorkerRequest =
       readonly body: Uint8Array;
       readonly contentType: string | null;
     };
+
+// An extraction worker loads the HTML pipeline before `ready`, so a host where it does not load in
+// a worker runs the extraction in the tool's thread; a fallback worker starts at once.
+if (
+  typeof workerData === "object" &&
+  workerData !== null &&
+  "preload" in workerData &&
+  workerData.preload === "extract"
+) {
+  await import("./extract.ts");
+}
 
 port.on("message", (request: WorkerRequest) => {
   void work(request).catch((error: unknown) => {
