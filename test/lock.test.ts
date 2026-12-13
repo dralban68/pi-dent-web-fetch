@@ -407,12 +407,17 @@ test("4.6 a call waiting for a held lock fails as its stage does", async (t) => 
   const first = await call(cwd, { url });
   const lock = join(cwd, first.details.path, "..", ".lock");
   await writeFile(lock, foreign());
-  const start = performance.now();
-  await assert.rejects(call(cwd, { url }, { limits: { idle: 300 } }), {
+  // Timed from the start of the `cache` stage, whose `idle` bound fires 300 ms later.
+  let start = Number.NaN;
+  const onUpdate = (update: { details: { stage?: string } }): void => {
+    if (update.details.stage === "cache") start = performance.now();
+  };
+  await assert.rejects(call(cwd, { url }, { limits: { idle: 300 }, onUpdate }), {
     message: new RegExp(`^WebFetch: timed out in cache after \\d+\\.\\d s: ${url}$`),
   });
-  // The wait itself ends at the bound, well before the watchdog's grace would end the call.
-  assert.ok(performance.now() - start < 800, "the wait ended at the stage's bound");
+  // The wait itself ends at the bound: the watchdog would end the call only its grace (500 ms) later.
+  const took = performance.now() - start;
+  assert.ok(took < 300 + 500, `the wait ended at the stage's bound (${took} ms)`);
 });
 
 /** Starts the lock test worker; terminated after the test. */

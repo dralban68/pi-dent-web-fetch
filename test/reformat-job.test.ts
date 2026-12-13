@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import fsp from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -420,9 +421,10 @@ test("stop bound: a last write behind the task's own hold names the bound, not t
 });
 
 /**
- * Runs a task whose completions hang until it ends, ends it by `stop` once its first write is done,
- * with `.lock` held by another process from then, released `releaseAfter` ms after the end (never
- * when undefined). Returns the outcome and how long `run` took from the end.
+ * Runs a task whose completions hang until it ends, with `.lock` held by another process from its
+ * first completion request, after its first write, and released `releaseAfter` ms after the end
+ * (never when undefined); ends it by `how`. Returns the outcome and how long `run` took from the
+ * end, the moment its completions' signal aborted.
  */
 async function endWithLockHeld(
   t: TestContext,
@@ -432,34 +434,44 @@ async function endWithLockHeld(
 ): Promise<{ outcome: JobOutcome; took: number; e: Entry }> {
   const e = await entry(t, 2);
   const abort = new AbortController();
-  const fake = controller(hang, abort.signal);
-  const budget = how === "budget" ? 400 : 60_000;
-  const input = e.input({ budget, limits: { ...e.input().limits, stop: stopMs } });
-  const started = performance.now();
-  const outcome = run(input, fake.controller);
-  await until(() => fake.progress.length > 0 && fake.calls.length === 2);
-  await writeFile(e.lock, FOREIGN, { flag: "wx" });
+  let ended = Number.NaN;
+  const fake = controller((prompt, options) => {
+    if (fake.calls.length === 1) {
+      // In the turn of the request, so before any later hold of the task can take `.lock`.
+      writeFileSync(e.lock, FOREIGN, { flag: "wx" });
+    }
+    options.signal.addEventListener(
+      "abort",
+      () => {
+        if (!Number.isNaN(ended)) return;
+        ended = performance.now();
+        if (releaseAfter !== undefined) setTimeout(() => void unlink(e.lock), releaseAfter);
+      },
+      { once: true },
+    );
+    return hang(prompt, options);
+  }, abort.signal);
   t.after(() => unlink(e.lock).catch(() => {}));
-  let ended: number;
+  const budget = how === "budget" ? BUDGET_MS : 60_000;
+  const input = e.input({ budget, limits: { ...e.input().limits, stop: stopMs } });
+  const outcome = run(input, fake.controller);
   if (how === "abort") {
-    ended = performance.now();
+    await until(() => fake.calls.length === 2);
     abort.abort(new Error("killed with Task kill"));
-  } else {
-    ended = started + budget;
-  }
-  if (releaseAfter !== undefined) {
-    setTimeout(() => void unlink(e.lock), Math.max(0, ended + releaseAfter - performance.now()));
   }
   const settled = await outcome;
   return { outcome: settled, took: performance.now() - ended, e };
 }
+
+/** The budget of the `budget` case: far past the task's first write, even under load. */
+const BUDGET_MS = 1000;
 
 // specs/web-fetch.md#reformat-task: the stop bound of the last write, after an abort and after the budget.
 for (const how of ["abort", "budget"] as const) {
   const first =
     how === "abort"
       ? `Reformat of ${CANONICAL} cancelled (killed with Task kill): 0 of 2 chunks settled, 2 pending. Call WebFetch with action "reformat" again to continue.`
-      : `Reformat of ${CANONICAL} stopped at its time limit of 0.4 s: 0 of 2 chunks settled, 2 pending. Call WebFetch with action "reformat" again to continue.`;
+      : `Reformat of ${CANONICAL} stopped at its time limit of ${BUDGET_MS / 1000} s: 0 of 2 chunks settled, 2 pending. Call WebFetch with action "reformat" again to continue.`;
   const status = how === "abort" ? "cancelled" : "completed";
 
   test(`stop bound (${how}): a last write whose lock is held for less than stop waits and succeeds`, async (t) => {
