@@ -45,6 +45,10 @@ cannot steer the agent into the local network.
   from the text. Treat `stale` as a failed poll.
 - **Breaking in 0.5.0:** `details.url` is now the final URL; the URL as given moved to
   `details.requestedUrl`. `details.finalUrl` is unchanged.
+- **Mixed versions sharing one cache:** 0.4.x reads the raw file of a 0.5.0 HTML, Markdown, text or
+  data entry as a stored file, shows its `File:` lines, and drops it when it refetches; 0.5.0
+  then fetches that entry again without validators. Nothing breaks, but upgrade every pi that
+  shares a cache directory.
 - **Reformat (optional, off by default):** a second model fixes the Markdown's structure; a chunk
   is accepted only when a check proves its text, code and links unchanged. It runs only when a
   call passes `"action": "reformat"`; `web.reformatModel` just names the model. The call fetches
