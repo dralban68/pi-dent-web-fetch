@@ -175,6 +175,24 @@ export function entryPaths(cwd: string, cacheDir: string, canonical: string): En
   };
 }
 
+/** The paths of the entry at the absolute directory `dir`, each display path absolute: a task's (specs/web-fetch.md#reformat-task). */
+export function pathsOfEntry(dir: string): EntryPaths {
+  const content = join(dir, "content.md");
+  const extracted = join(dir, "extracted.md");
+  const meta = join(dir, "meta.json");
+  return {
+    dir,
+    content,
+    extracted,
+    meta,
+    chunks: join(dir, "reformat"),
+    relativeContent: undefined,
+    displayContent: content,
+    displayExtracted: extracted,
+    displayMeta: meta,
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

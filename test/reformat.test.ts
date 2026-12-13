@@ -7,7 +7,17 @@ import { test } from "node:test";
 
 import type { WebConfig } from "../lib/config.ts";
 import { checkChunk, reduce } from "../lib/reduce.ts";
-import { chunkBudget, chunks, completeChunk } from "../lib/reformat.ts";
+import {
+  CompletionPlaces,
+  SYSTEM_PROMPT,
+  chunkBudget,
+  chunks,
+  completeChunk,
+  standaloneComplete,
+  type Complete,
+  type CompletionRequest,
+  type Registry,
+} from "../lib/reformat.ts";
 import { createReformatInstance } from "../lib/reformat-task.ts";
 import {
   call,
@@ -429,27 +439,230 @@ test("7.3 a block longer than the budget is kept unsent as too long", async (t) 
   assert.equal(reformat.state, "done");
 });
 
-const MODEL = { provider: "stub", id: "fast", maxTokens: 8000, thinking: undefined };
+const MODEL = { provider: "stub", id: "fast", maxTokens: 8000, reasoning: null };
+const live = (): AbortSignal => new AbortController().signal;
+const rejecting =
+  (message: string): Complete =>
+  () =>
+    Promise.reject(new Error(message));
 
-// specs/web-fetch.md#completion: the `chunk` limit.
-test("7.4 a completion that passes its time limit is kept as timed out", async () => {
-  const stub = stubRegistry(() => ({ hang: true }));
+// specs/web-fetch.md#completion: the two arguments of `complete`.
+test("7.4 a completion passes the job input's model, the system prompt, the chunk, and the signal and timeout", async () => {
+  const seen: Parameters<Complete>[] = [];
+  const complete: Complete = async (...args) => {
+    seen.push(args);
+    return { stopReason: "stop", text: VALID };
+  };
+  const stop = live();
+  const before = Date.now();
   const outcome = await completeChunk(
-    stub.registry,
-    MODEL,
-    "Some text",
-    new AbortController().signal,
-    20,
+    complete,
+    { provider: "p", id: "m", maxTokens: 123, reasoning: "high" },
+    SOURCE,
+    stop,
+    60_000,
   );
-  assert.deepEqual(outcome, { reason: "timed out" });
+  assert.deepEqual(outcome, { text: VALID });
+  const [request, options] = seen[0] ?? [];
+  assert.equal(seen.length, 1);
+  const timestamp = request?.context.messages[0]?.timestamp ?? 0;
+  assert.ok(timestamp >= before && timestamp <= Date.now());
+  assert.deepEqual(request, {
+    provider: "p",
+    id: "m",
+    context: {
+      systemPrompt: SYSTEM_PROMPT,
+      messages: [{ role: "user", content: SOURCE, timestamp }],
+    },
+    options: { maxTokens: 123, reasoning: "high" },
+  });
+  assert.equal(options?.signal, stop);
+  assert.equal(options?.timeout, 60_000);
+  await completeChunk(complete, MODEL, SOURCE, stop, 5);
+  assert.deepEqual(seen[1]?.[0].options, { maxTokens: 8000 }, "no reasoning when it is null");
 });
 
-// specs/web-fetch.md#reformat-task: a stopped task's completion settles no chunk.
-test("7.4 a completion stopped by its task settles nothing", async () => {
-  const stop = new AbortController();
-  const stub = stubRegistry(() => {
-    stop.abort();
-    return { hang: true };
+// specs/web-fetch.md#kept-chunks: each rejection of `complete` keeps its chunk with its reason.
+for (const [message, outcome] of [
+  ["timed out after 60000 ms", { reason: "timed out" }],
+  ["model not found: stub/none", { reason: "model error" }],
+  ["credentials failed: no key", { reason: "model error" }],
+  ["provider error: overloaded", { reason: "model error" }],
+  ["invalid request: bad", { reason: "model error" }],
+  ["aborted", { reason: "model error" }],
+] as const) {
+  test(`7.6 a completion rejected with "${message}" while the task runs keeps its chunk as ${outcome.reason}`, async () => {
+    assert.deepEqual(await completeChunk(rejecting(message), MODEL, SOURCE, live(), 50), outcome);
   });
-  assert.equal(await completeChunk(stub.registry, MODEL, "Text", stop.signal, 60_000), "stopped");
+}
+
+// specs/web-fetch.md#kept-chunks: `aborted` after the task ended leaves the chunk pending.
+test("7.6 a completion rejected with aborted after its task ended settles nothing", async () => {
+  const stop = new AbortController();
+  const complete: Complete = async () => {
+    stop.abort();
+    throw new Error("aborted");
+  };
+  assert.equal(await completeChunk(complete, MODEL, SOURCE, stop.signal, 50), "stopped");
+});
+
+/** A registry of one model whose stream answers by `answer`, recording the running completions. */
+function streams(answer: (signal: AbortSignal) => Promise<Record<string, unknown>>) {
+  const load = { running: 0, most: 0, calls: [] as Record<string, unknown>[] };
+  const model = { provider: "stub", id: "fast", maxTokens: 8000 };
+  const registry = {
+    find: (provider: string, id: string) =>
+      provider === model.provider && id === model.id ? model : undefined,
+    streamSimple(_model: unknown, _context: unknown, options: Record<string, unknown>) {
+      load.calls.push(options);
+      return {
+        async result() {
+          load.running += 1;
+          load.most = Math.max(load.most, load.running);
+          try {
+            return await answer(options.signal as AbortSignal);
+          } finally {
+            load.running -= 1;
+          }
+        },
+      };
+    },
+  } as unknown as Registry;
+  return { registry, load };
+}
+
+const REQUEST: CompletionRequest = {
+  provider: "stub",
+  id: "fast",
+  context: { systemPrompt: "s", messages: [{ role: "user", content: "c", timestamp: 1 }] },
+  options: { maxTokens: 10, reasoning: "low" },
+};
+/** A promise the test resolves. */
+function opening() {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+const answered = (output: string) => ({
+  stopReason: "stop",
+  content: [{ type: "text", text: output }],
+});
+const untilAborted = (signal: AbortSignal) =>
+  new Promise<Record<string, unknown>>((resolve) =>
+    signal.addEventListener("abort", () => resolve({ stopReason: "aborted", content: [] })),
+  );
+
+// specs/web-fetch.md#completion: the standalone `complete` and its rejections.
+test("7.4 the standalone complete resolves with the stop reason and the text parts, through the call's registry", async () => {
+  const { registry, load } = streams(async () => ({
+    stopReason: "length",
+    content: [
+      { type: "text", text: "a" },
+      { type: "thinking", thinking: "x" },
+      { type: "text", text: "b" },
+    ],
+  }));
+  const complete = standaloneComplete(registry, new CompletionPlaces(), 1);
+  assert.deepEqual(await complete(REQUEST, { signal: live(), timeout: 1000 }), {
+    stopReason: "length",
+    text: "ab",
+  });
+  assert.equal(load.calls[0]?.maxTokens, 10);
+  assert.equal(load.calls[0]?.reasoning, "low");
+});
+
+test("7.4 the standalone complete rejects with model not found, provider error, timed out and aborted", async () => {
+  const places = new CompletionPlaces();
+  const ok = streams(async () => answered("x"));
+  await assert.rejects(
+    standaloneComplete(
+      ok.registry,
+      places,
+      1,
+    )({ ...REQUEST, id: "none" }, { signal: live(), timeout: 1000 }),
+    { message: "model not found: stub/none" },
+  );
+  const throwing = {
+    find: () => ({}),
+    streamSimple: () => {
+      throw new Error("no stream");
+    },
+  } as unknown as Registry;
+  await assert.rejects(
+    standaloneComplete(throwing, places, 1)(REQUEST, { signal: live(), timeout: 1000 }),
+    { message: "provider error: no stream" },
+  );
+  const failing = streams(async () => {
+    throw new Error("socket closed");
+  });
+  await assert.rejects(
+    standaloneComplete(failing.registry, places, 1)(REQUEST, { signal: live(), timeout: 1000 }),
+    { message: "provider error: socket closed" },
+  );
+  const erroring = streams(async () => ({
+    stopReason: "error",
+    errorMessage: "overloaded",
+    content: [],
+  }));
+  await assert.rejects(
+    standaloneComplete(erroring.registry, places, 1)(REQUEST, { signal: live(), timeout: 1000 }),
+    { message: "provider error: overloaded" },
+  );
+  const hanging = streams(untilAborted);
+  await assert.rejects(
+    standaloneComplete(hanging.registry, places, 1)(REQUEST, { signal: live(), timeout: 30 }),
+    { message: "timed out after 30 ms" },
+  );
+  const stop = new AbortController();
+  const pending = standaloneComplete(
+    hanging.registry,
+    places,
+    1,
+  )(REQUEST, {
+    signal: stop.signal,
+    timeout: 60_000,
+  });
+  stop.abort();
+  await assert.rejects(pending, { message: "aborted" });
+  // Every place was released: four more completions run at once.
+  const gate = opening();
+  const held = streams(async () => {
+    await gate.promise;
+    return answered("x");
+  });
+  const four = Array.from({ length: 4 }, () =>
+    standaloneComplete(held.registry, places, 1)(REQUEST, { signal: live(), timeout: 1000 }),
+  );
+  await new Promise((next) => setImmediate(next));
+  assert.equal(held.load.running, 4);
+  gate.resolve();
+  await Promise.all(four);
+});
+
+// specs/web-fetch.md#chunks, specs/web-fetch.md#completion: at most 4 at once; the timeout counts from the place.
+test("7.4 the standalone complete runs 4 completions at once and counts each timeout from its place", async () => {
+  const places = new CompletionPlaces();
+  const gate = opening();
+  // A stream ends when its completion is aborted, as a provider's does.
+  const { registry, load } = streams((signal) =>
+    Promise.race([gate.promise.then(() => answered("x")), untilAborted(signal)]),
+  );
+  const complete = standaloneComplete(registry, places, 1);
+  // The fifth waits for a place longer than its timeout, and does not time out while it waits.
+  const all = Promise.allSettled(
+    Array.from({ length: 5 }, () => complete(REQUEST, { signal: live(), timeout: 100 })),
+  );
+  await new Promise((next) => setImmediate(next));
+  assert.equal(load.running, 4);
+  await new Promise((next) => setTimeout(next, 150));
+  gate.resolve();
+  const settled = await all;
+  assert.deepEqual(
+    settled.map((each) => each.status),
+    ["rejected", "rejected", "rejected", "rejected", "fulfilled"],
+  );
+  assert.equal(load.most, 4);
 });

@@ -905,7 +905,7 @@ test("a model that never answers: every chunk timed out at the chunk limit", asy
 test("other processes: a recent running state gives the notice and no register; an orphaned one is resumed", async (t) => {
   const s = await setup(t, 1);
   const meta = await s.meta();
-  // Updated a second ago: recent for the default `orphan`, orphaned for one of 500 ms.
+  // Updated a second ago: recent for `orphan`.
   const now = new Date(Date.now() - 1000).toISOString();
   meta.reformat = {
     model: "stub/fast",
@@ -931,7 +931,11 @@ test("other processes: a recent running state gives the notice and no register; 
     ),
   );
   assert.deepEqual(fake.actions(), ["probe", "find"]);
-  const resumed = await s.go({}, { events: fake.bus, limits: { orphan: 500 } });
+  // Updated more than `orphan` (90 s) ago: the call and the task's start check both resume it.
+  const old = new Date(Date.now() - 91_000).toISOString();
+  meta.reformat = { ...meta.reformat, startedAt: old, progressAt: old, updatedAt: old };
+  await writeFile(join(s.dir, "meta.json"), JSON.stringify(meta));
+  const resumed = await s.go({}, { events: fake.bus });
   assert.deepEqual(resumed.details.task, { taskId: "t1", joined: false });
   await fake.jobs[0]?.settled;
   assert.equal((await s.meta()).reformat.state, "done");
