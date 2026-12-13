@@ -266,16 +266,37 @@ terms:
     history:
       - date: 2026-12-12
         op: add
+  - id: entry-lock
+    label: entry lock
+    meaning: "The .lock file of a cache entry: an exclusive lease, renewed by its holder, shared across threads and processes, that every read and write of the entry holds."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-13
+        op: add
+      - date: 2026-12-13
+        op: deprecate
+        from: entry-turn
   - id: entry-turn
     label: turn
     meaning: "The exclusive slot, shared by every extension instance of the process, covering one read of an entry, one write, or the read of reformat through the task's start."
     owner: specs/web-fetch.md
     group: WebFetch
     key: local
-    status: active
+    status: deprecated
+    replacedBy:
+      - entry-lock
+    reason: renamed
     history:
       - date: 2026-12-12
         op: add
+      - date: 2026-12-13
+        op: deprecate
+        reason: renamed
+        replacedBy:
+          - entry-lock
   - id: exact-content-check
     label: exact-content check
     meaning: "The comparison of a chunk's reduction before and after the reformat model, which accepts the output only when its text, code and URLs are unchanged."
@@ -378,6 +399,16 @@ terms:
     history:
       - date: 2026-11-26
         op: add
+  - id: holder-record
+    label: holder record
+    meaning: "The JSON record in .lock naming the lock's holder: pid, thread, job id, token and the time it was taken."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-13
+        op: add
   - id: hop
     label: hop
     meaning: "One request of a fetch: the first request, or one that follows a redirect, each checked by the address guard."
@@ -417,6 +448,26 @@ terms:
     status: active
     history:
       - date: 2026-12-12
+        op: add
+  - id: job-input
+    label: job input
+    meaning: "The cloneable object a reformat task is registered with and that run receives: entry, URL, model, budget, source hash, pid and limits."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-13
+        op: add
+  - id: job-module
+    label: job module
+    meaning: "lib/reformat-job.ts, whose run(input, controller) performs one reformat task in pi-dent's job worker or in this process."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-13
         op: add
   - id: kept-chunk
     label: kept chunk
@@ -532,7 +583,7 @@ terms:
         op: add
   - id: orphaned-task
     label: orphaned task
-    meaning: "A running reformat whose updatedAt is older than orphan and for which no live job or task of this process runs; it counts as interrupted."
+    meaning: "A running reformat whose updatedAt is older than orphan, or whose pid is this process's, while no task runs for it; it counts as interrupted."
     owner: specs/web-fetch.md
     group: WebFetch
     key: local
@@ -540,6 +591,9 @@ terms:
     history:
       - date: 2026-12-12
         op: add
+      - date: 2026-12-13
+        op: update
+        meaning: "A running reformat whose updatedAt is older than orphan and for which no live job or task of this process runs; it counts as interrupted."
   - id: owning-layer
     label: owning layer
     meaning: The layer a configuration key is attributed to
@@ -766,13 +820,26 @@ terms:
         op: add
   - id: standalone
     label: standalone
-    meaning: "How a reformat task runs when pi-dent does not answer the probe: in this process, with no task row, its state visible only in meta.json and later calls."
+    meaning: "How a reformat task runs when pi-dent does not answer the probe or its job workers are unavailable: in this process, with no task row, its state visible in meta.json and later calls."
     owner: specs/web-fetch.md
     group: WebFetch
     key: shared
     status: active
     history:
       - date: 2026-12-12
+        op: add
+      - date: 2026-12-13
+        op: update
+        meaning: "How a reformat task runs when pi-dent does not answer the probe: in this process, with no task row, its state visible only in meta.json and later calls."
+  - id: stop-bound
+    label: stop bound
+    meaning: "The 700 ms a reformat task has after its abort, budget or failure for its last write, waits for the lock included."
+    owner: specs/web-fetch.md
+    group: WebFetch
+    key: local
+    status: active
+    history:
+      - date: 2026-12-13
         op: add
   - id: stored-file
     label: stored file

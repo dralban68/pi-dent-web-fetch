@@ -1479,7 +1479,7 @@ also means the entry was replaced.
 
 The stop bound of a task is 700 ms (`stop`) after its signal aborted, its budget was reached, or
 its failure (a failed write, or anything else thrown), whichever came first; after an abort it is
-below pi-dent's stop grace. The task's last write, its waits for its thread's turn and for the
+below pi-dent's stop grace. The task's last write, its waits for its thread's earlier holds and for the
 lock included ([entry lock](#entry-lock)), MUST have ended by then; a write not done by then
 fails, and `run` returns.
 
