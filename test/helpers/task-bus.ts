@@ -150,14 +150,14 @@ export function taskBus(options: BusOptions) {
     if (internal === undefined) throw new Error("not a job of this bus");
     return internal;
   };
-  /** The jobs of a key in the job table, stopping and queued ones included (§5). */
+  /** The jobs of a key in the job table, stopping and queued ones included (extension-task-api.md §5). */
   const live = (key: string): FakeJob[] => jobs.filter((job) => job.key === key && !of(job).left);
   const isStopping = (job: FakeJob): boolean =>
     job.cancelReason !== undefined || of(job).outcome !== undefined;
-  /** The job a `register` of `key` joins: the live one that is not stopping (§3.1). */
+  /** The job a `register` of `key` joins: the live one that is not stopping (extension-task-api.md §3.1). */
   const joinable = (key: string): FakeJob | undefined => live(key).find((job) => !isStopping(job));
 
-  /** Settles the job's rows once (§4.6). */
+  /** Settles the job's rows once (extension-task-api.md §4.6). */
   const settleRows = (internal: Internal, value: Settlement): void => {
     if (internal.job.settledAt !== 0) return;
     internal.job.settledAt = performance.now();
@@ -165,7 +165,7 @@ export function taskBus(options: BusOptions) {
     internal.settle(value);
   };
 
-  /** The job leaves the job table: `onEnd`, then the start of a job queued behind it (§4, §4.8). */
+  /** The job leaves the job table: `onEnd`, then the start of a job queued behind it (extension-task-api.md §4, §4.8). */
   const leave = (internal: Internal, terminated: boolean): void => {
     if (internal.left) return;
     internal.left = true;
@@ -193,7 +193,7 @@ export function taskBus(options: BusOptions) {
     );
   };
 
-  /** Starts the job's worker once: loads its module and calls `run` (§4.1, §4.2). */
+  /** Starts the job's worker once: loads its module and calls `run` (extension-task-api.md §4.1, §4.2). */
   const start = (internal: Internal): void => {
     if (internal.workerStarted || internal.left) return;
     internal.workerStarted = true;
@@ -221,7 +221,7 @@ export function taskBus(options: BusOptions) {
           progress: (update: ProgressUpdate) => {
             if (job.settledAt === 0) job.progress.push(structuredClone(update));
           },
-          // pi-dent answers `aborted` once the job was cancelled or settled (§4.5).
+          // pi-dent answers `aborted` once the job was cancelled or settled (extension-task-api.md §4.5).
           complete: ((request, completion) => {
             if (job.cancelReason !== undefined || internal.outcome !== undefined) {
               return Promise.reject(new Error("aborted"));
@@ -254,7 +254,7 @@ export function taskBus(options: BusOptions) {
     internal.setRan(ran);
   };
 
-  /** The outcome arrives: the rows settle and the worker is terminated, so the job leaves (§4.6). */
+  /** The outcome arrives: the rows settle and the worker is terminated, so the job leaves (extension-task-api.md §4.6). */
   const finish = (internal: Internal, value: Settlement): void => {
     if (internal.outcome !== undefined || internal.left) return;
     internal.outcome = value;
@@ -262,7 +262,7 @@ export function taskBus(options: BusOptions) {
     leave(internal, false);
   };
 
-  /** Cancels a job (§4.7): before its start it leaves at once, else its signal aborts and the grace runs. */
+  /** Cancels a job (extension-task-api.md §4.7): before its start it leaves at once, else its signal aborts and the grace runs. */
   const cancelJob = (internal: Internal, reason: string): void => {
     const { job } = internal;
     if (job.cancelReason !== undefined || internal.left) return;
@@ -432,13 +432,13 @@ export function taskBus(options: BusOptions) {
       workers = value;
       resolveReady(value);
     },
-    /** Cancels a job as `Task kill` does (§4.7). */
+    /** Cancels a job as `Task kill` does (extension-task-api.md §4.7). */
     kill(job: FakeJob, reason = "killed with Task kill"): number {
       cancelJob(of(job), reason);
       return performance.now();
     },
     /**
-     * Ends a job as the stop grace does for a worker that never sees its abort (§4.7): its rows
+     * Ends a job as the stop grace does for a worker that never sees its abort (extension-task-api.md §4.7): its rows
      * settle `cancelled`, it leaves terminated, and its `run`, which this thread cannot stop, sees
      * no abort until `reap`.
      */
