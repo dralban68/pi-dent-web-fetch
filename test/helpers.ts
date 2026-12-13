@@ -16,6 +16,7 @@ import {
   runWebFetch,
   type ProgressUpdate,
   type WebFetchLimits,
+  type WebFetchOptions,
   type WebFetchParams,
 } from "../lib/tool.ts";
 
@@ -176,6 +177,8 @@ export interface CallOptions {
   readonly notify?: (message: string) => void;
   /** The extension instance's reformat state: its completion places and standalone tasks. */
   readonly instance?: ReformatInstance;
+  /** specs/web-fetch.md#test-seam: the entry each kind of worker starts from. */
+  readonly workers?: WebFetchOptions["workers"];
 }
 
 /** Calls the tool's core with the test seam allowing the loopback server. */
@@ -203,6 +206,7 @@ export function call(cwd: string, params: WebFetchParams, options: CallOptions =
       ...(options.limits === undefined ? {} : { limits: options.limits }),
       ...(options.stall === undefined ? {} : { stall: options.stall }),
       ...(options.events === undefined ? {} : { events: options.events }),
+      ...(options.workers === undefined ? {} : { workers: options.workers }),
     },
   );
 }

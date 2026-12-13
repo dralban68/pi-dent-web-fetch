@@ -18,6 +18,8 @@ import { Worker } from "node:worker_threads";
 
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { extract } from "../lib/extract.ts";
+import { pageText, type RawItem, type RawRun } from "../lib/pdf.ts";
+import { buildPdf, textRun } from "./helpers/pdf.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
@@ -93,23 +95,57 @@ test("2.2 the entry module loads with only the packages of `dependencies` instal
   assert.equal(result.extensions.filter((e) => e.path.startsWith(stage)).length, 1);
 });
 
-// specs/web-fetch.md#extraction-worker
-test("5.10 the extraction worker entry starts and extracts when installed under node_modules", async (t) => {
-  // specs/web-fetch.md#extraction-worker, specs/web-fetch.md#package: the worker loads its entry
-  // from the installed package, where Node refuses to strip types under node_modules.
+/** A copy of the staged package installed under its own `node_modules`, beside its dependencies. */
+function installedCopy(t: TestContext): string {
   const stage = stageInstall(t);
   const installed = join(stage, "node_modules", "pi-dent-web-fetch");
   cpSync(join(stage, "lib"), join(installed, "lib"), { recursive: true });
   cpSync(join(stage, "package.json"), join(installed, "package.json"));
-  // The entry extract-worker.ts starts, with the options it passes: none.
-  const worker = new Worker(pathToFileURL(join(installed, "lib", "extract-worker.mjs")));
-  const page = `<!doctype html><html><head><title>Hi</title></head><body><article><h1>Hi</h1><p>${"Some body text. ".repeat(20)}</p></article></body></html>`;
+  return installed;
+}
+
+/**
+ * Starts a worker from `entry` as the tool does, with no options; `read` gives its messages in
+ * order, and rejects once the worker failed with none left.
+ */
+function startEntry(t: TestContext, entry: string) {
+  const worker = new Worker(pathToFileURL(entry));
   t.after(() => void worker.terminate());
-  const reply = new Promise<unknown>((resolve, reject) => {
-    worker.once("message", resolve);
-    worker.once("error", reject);
-    worker.once("exit", (code) => reject(new Error(`the worker exited with code ${code}`)));
+  const messages: unknown[] = [];
+  let failure: unknown;
+  let wake = (): void => {};
+  worker.on("message", (message: unknown) => {
+    messages.push(message);
+    wake();
   });
+  worker.once("error", (error) => {
+    failure = error;
+    wake();
+  });
+  worker.once("exit", (code) => {
+    failure ??= new Error(`the worker exited with code ${code}`);
+    wake();
+  });
+  let index = 0;
+  const read = async (): Promise<unknown> => {
+    for (;;) {
+      if (index < messages.length) return messages[index++];
+      if (failure !== undefined) throw failure;
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+    }
+  };
+  return { worker, read };
+}
+
+// specs/web-fetch.md#extraction-worker, specs/web-fetch.md#package
+test("5.10 the extraction worker entry starts and extracts when installed under node_modules", async (t) => {
+  // The worker loads its entry from the installed package, where Node refuses to strip types
+  // under node_modules.
+  const installed = installedCopy(t);
+  const { worker, read } = startEntry(t, join(installed, "lib", "extract-worker.mjs"));
+  const page = `<!doctype html><html><head><title>Hi</title></head><body><article><h1>Hi</h1><p>${"Some body text. ".repeat(20)}</p></article></body></html>`;
   // HTML, so the extraction's lazily imported modules (linkedom, Readability) load from the install.
   worker.postMessage({
     type: "extract",
@@ -118,8 +154,31 @@ test("5.10 the extraction worker entry starts and extracts when installed under 
     contentType: "text/html; charset=utf-8",
     finalUrl: "https://example.test/",
   });
-  assert.deepEqual(await reply, {
+  assert.deepEqual(await read(), { type: "ready" });
+  assert.deepEqual(await read(), {
     type: "done",
     extracted: extract("html", page, "https://example.test/"),
   });
+});
+
+// specs/web-fetch.md#extraction-worker, specs/web-fetch.md#pdf, specs/web-fetch.md#package
+test("5.9 the PDF worker entry starts and extracts a PDF when installed under node_modules", async (t) => {
+  const installed = installedCopy(t);
+  const { worker, read } = startEntry(t, join(installed, "lib", "pdf-worker.mjs"));
+  worker.postMessage({
+    bytes: buildPdf([textRun({ text: "The quick brown fox", x: 72, y: 720 })]),
+    pageLimit: 100,
+  });
+  assert.deepEqual(await read(), { type: "ready" });
+  const page = (await read()) as Record<string, unknown>;
+  assert.equal(page.type, "page");
+  assert.equal(
+    pageText(
+      page.items as RawItem[],
+      page.runs as RawRun[],
+      page.view as [number, number, number, number],
+    ),
+    "The quick brown fox",
+  );
+  assert.deepEqual(await read(), { type: "done", total: 1 });
 });

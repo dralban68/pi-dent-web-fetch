@@ -4,13 +4,14 @@
  * worker is the same code as the in-thread extraction, loaded from `extract-worker-entry.ts`
  * through the plain JavaScript entry `extract-worker.mjs` (specs/web-fetch.md#package); the
  * fallback gets a new worker of its own, so the extraction it replaces cannot run alongside it.
+ * A worker that cannot start runs its work in this thread instead, for the rest of the process.
  */
 
 import { Worker } from "node:worker_threads";
 
-import type { ContentKind } from "./decode.ts";
+import { decodeBody, type ContentKind } from "./decode.ts";
 import type { Extracted } from "./extract.ts";
-import type { FallbackKind } from "./fallback.ts";
+import { fallbackText, type FallbackKind } from "./fallback.ts";
 import { errorMessage } from "./errors.ts";
 import { stepTimer } from "./timer.ts";
 
@@ -29,6 +30,9 @@ export interface FallbackRequest {
   readonly contentType: string | null;
 }
 
+/** A worker's entry module: a file URL or a path (specs/web-fetch.md#test-seam, `workers`). */
+export type WorkerEntry = string | URL;
+
 export interface ExtractWorkerOptions {
   /** Stops the worker and settles with `aborted`. */
   readonly signal?: AbortSignal | undefined;
@@ -36,21 +40,30 @@ export interface ExtractWorkerOptions {
   readonly timeoutMs: number;
   /** The test seam of specs/web-fetch.md#test-seam: the worker's work never ends, so it is stopped at its bound. */
   readonly stall?: boolean;
+  /** The test seam of specs/web-fetch.md#test-seam: the entry the worker starts from. */
+  readonly entry?: WorkerEntry | undefined;
 }
 
-/** What one worker settles with: its result, or why the host stopped it. */
+/** What one worker settles with: its result, why the host stopped it, or why it could not start. */
 export type WorkerSettled<T> =
   | { readonly outcome: "done"; readonly value: T }
   | { readonly outcome: "timeout" }
-  | { readonly outcome: "aborted" };
+  | { readonly outcome: "aborted" }
+  | { readonly outcome: "unavailable"; readonly reason: string };
 
+/** `unavailable`, when present, is why the work ran in this thread (specs/web-fetch.md#extraction-worker). */
 export type WorkerExtraction =
-  | { readonly outcome: "done"; readonly extracted: Extracted }
+  | { readonly outcome: "done"; readonly extracted: Extracted; readonly unavailable?: string }
   | { readonly outcome: "timeout" }
   | { readonly outcome: "aborted" };
 
 export type WorkerFallback =
-  | { readonly outcome: "done"; readonly text: string; readonly notices: readonly string[] }
+  | {
+      readonly outcome: "done";
+      readonly text: string;
+      readonly notices: readonly string[];
+      readonly unavailable?: string;
+    }
   | { readonly outcome: "timeout" }
   | { readonly outcome: "aborted" };
 
@@ -64,8 +77,110 @@ interface WorkerMessage {
 
 const ENTRY = new URL("./extract-worker.mjs", import.meta.url);
 
+/** specs/web-fetch.md#extraction-worker: the notice of an extraction or fallback run in this thread. */
+export const noticeInThread = (reason: string): string =>
+  `Extraction ran in the tool's thread: workers are unavailable (${reason}); a slow page can delay the session.`;
+
+/** The entries found unavailable, with the reason, for the rest of the process (specs/web-fetch.md#extraction-worker). */
+const unavailableEntries = new Map<string, string>();
+
+export interface WorkerHandlers {
+  /** A message the worker posted after `ready`. */
+  readonly message: (message: unknown) => void;
+  /** The worker emitted an error or exited after `ready`. */
+  readonly failed: (reason: string) => void;
+  /** The worker emitted an error or exited before `ready`: its entry is now unavailable. */
+  readonly unavailable: (reason: string) => void;
+}
+
+/** A started worker and the stop that terminates it without counting as a failure; or why none started. */
+export type WorkerStart =
+  | { readonly worker: Worker; readonly stop: () => void }
+  | { readonly unavailable: string };
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Starts a worker from `entry` (specs/web-fetch.md#extraction-worker). An entry found unavailable
+ * earlier in the process starts nothing, and neither does one whose construction throws; one that
+ * emits an error or exits before it posts `{ type: "ready" }` calls `unavailable`. Each records the
+ * entry as unavailable. `name` names the worker in the reason of an exit after `ready`.
+ */
+export function startWorker(
+  entry: WorkerEntry,
+  name: string,
+  handlers: WorkerHandlers,
+): WorkerStart {
+  const key = String(entry);
+  const known = unavailableEntries.get(key);
+  if (known !== undefined) return { unavailable: known };
+  let worker: Worker;
+  try {
+    worker = new Worker(entry);
+  } catch (error) {
+    const reason = errorMessage(error);
+    unavailableEntries.set(key, reason);
+    return { unavailable: reason };
+  }
+  let ready = false;
+  // Set once the host stops the worker or it failed: later events are of no interest.
+  let over = false;
+  const end = (reason: string): void => {
+    if (over) return;
+    over = true;
+    if (ready) {
+      handlers.failed(reason);
+      return;
+    }
+    unavailableEntries.set(key, reason);
+    handlers.unavailable(reason);
+  };
+  worker.on("message", (message: unknown) => {
+    if (over) return;
+    if (!ready && isRecord(message) && message.type === "ready") ready = true;
+    else handlers.message(message);
+  });
+  worker.on("error", (error: unknown) => end(errorMessage(error)));
+  worker.on("exit", (code: number) =>
+    end(
+      ready
+        ? `the ${name} exited with code ${code}`
+        : `the worker exited with code ${code} before it was ready`,
+    ),
+  );
+  const stop = (): void => {
+    over = true;
+    // The promise of terminate is not awaited, so the caller settles at once.
+    void worker.terminate();
+  };
+  return { worker, stop };
+}
+
+function bufferOf(bytes: Uint8Array): Buffer {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/** The body's text and the notice of specs/web-fetch.md#character-decoding, when there is one. */
+function decode(bytes: Uint8Array, contentType: string | null, kind: ContentKind) {
+  const result = decodeBody(bufferOf(bytes), contentType, kind);
+  return { text: result.text, notices: result.notice === undefined ? [] : [result.notice] };
+}
+
+/** The work of an extraction worker: decoding, then the extraction, on whichever thread runs it. */
+export async function extractBody(request: ExtractRequest): Promise<Extracted> {
+  // The extraction's modules are loaded only for an extraction, so a fallback worker starts at once.
+  const { extract } = await import("./extract.ts");
+  const body = decode(request.body, request.contentType, request.kind);
+  const extracted = extract(request.kind, body.text, request.finalUrl);
+  return { ...extracted, notices: [...body.notices, ...extracted.notices] };
+}
+
+/** The work of a fallback worker: decoding, then the fallback, on whichever thread runs it. */
+export function fallbackBody(request: FallbackRequest): { text: string; notices: string[] } {
+  const body = decode(request.body, request.contentType, request.kind);
+  return { text: fallbackText(request.kind, body.text), notices: body.notices };
 }
 
 function isExtracted(value: unknown): value is Extracted {
@@ -90,9 +205,9 @@ function isWorkerMessage(value: unknown): value is WorkerMessage {
 
 /**
  * Runs one worker for `request` and settles with its `done` value, with `timeout` when the worker is
- * stopped at `timeoutMs`, or with `aborted` when `signal` fires; the worker is terminated in each
- * case. A worker that throws, exits on its own or cannot start rejects with an `Error` naming the
- * reason (specs/web-fetch.md#extraction-worker).
+ * stopped at `timeoutMs`, with `aborted` when `signal` fires, or with `unavailable` when the worker
+ * cannot start; the worker is terminated in each case. A worker that throws or exits on its own
+ * after it was ready rejects with an `Error` naming the reason (specs/web-fetch.md#extraction-worker).
  */
 export function runInWorker<T>(
   request: object,
@@ -106,8 +221,8 @@ export function runInWorker<T>(
   if (signal?.aborted === true) return Promise.resolve({ outcome: "aborted" });
 
   return new Promise<WorkerSettled<T>>((resolve, reject) => {
-    const worker = new Worker(ENTRY);
     let cancelTimer: (() => void) | undefined;
+    let stopWorker: (() => void) | undefined;
     let settled = false;
 
     const finish = (action: () => void): void => {
@@ -115,42 +230,48 @@ export function runInWorker<T>(
       settled = true;
       cancelTimer?.();
       signal?.removeEventListener("abort", onAbort);
-      // Terminating interrupts a synchronous extraction; the promise of terminate is not awaited,
-      // so the call settles at once.
-      void worker.terminate();
+      // Stopping interrupts a synchronous extraction.
+      stopWorker?.();
       action();
     };
     const onAbort = (): void => finish(() => resolve({ outcome: "aborted" }));
     const failed = (message: string): void => finish(() => reject(new Error(message)));
 
+    const started = startWorker(options.entry ?? ENTRY, "extraction worker", {
+      message(message) {
+        if (!isWorkerMessage(message)) {
+          failed("the extraction worker sent an unknown message");
+        } else if (message.type === "error") {
+          failed(typeof message.message === "string" ? message.message : "the extraction failed");
+        } else {
+          const value = readDone(message);
+          if (value === undefined) failed("the extraction worker sent a malformed result");
+          else finish(() => resolve({ outcome: "done", value }));
+        }
+      },
+      failed,
+      unavailable: (reason) => finish(() => resolve({ outcome: "unavailable", reason })),
+    });
+    if ("unavailable" in started) {
+      resolve({ outcome: "unavailable", reason: started.unavailable });
+      return;
+    }
+    stopWorker = started.stop;
     if (Number.isFinite(options.timeoutMs)) {
       cancelTimer = stepTimer(options.timeoutMs, () =>
         finish(() => resolve({ outcome: "timeout" })),
       );
     }
     signal?.addEventListener("abort", onAbort, { once: true });
-
-    worker.on("message", (message: unknown) => {
-      if (!isWorkerMessage(message)) {
-        failed("the extraction worker sent an unknown message");
-      } else if (message.type === "error") {
-        failed(typeof message.message === "string" ? message.message : "the extraction failed");
-      } else {
-        const value = readDone(message);
-        if (value === undefined) failed("the extraction worker sent a malformed result");
-        else finish(() => resolve({ outcome: "done", value }));
-      }
-    });
-    worker.on("error", (error: unknown) => failed(errorMessage(error)));
-    worker.on("exit", (code: number) => failed(`the extraction worker exited with code ${code}`));
     // specs/web-fetch.md#test-seam: a stalled worker gets no work, so it is stopped at its bound.
-    if (options.stall !== true) worker.postMessage(request);
+    if (options.stall !== true) started.worker.postMessage(request);
   });
 }
 
 /**
  * Extracts `request` in a worker thread (specs/web-fetch.md#extraction-worker): the extraction a
- * worker returns is the one the same input gives on any thread.
+ * worker returns is the one the same input gives on any thread. When the worker is unavailable, the
+ * extraction runs in this thread, and `unavailable` says why.
  */
 export async function extractInWorker(
   request: ExtractRequest,
@@ -159,13 +280,17 @@ export async function extractInWorker(
   const settled = await runInWorker({ type: "extract", ...request }, options, (message) =>
     message.type === "done" && isExtracted(message.extracted) ? message.extracted : undefined,
   );
+  if (settled.outcome === "unavailable") {
+    return { outcome: "done", extracted: await extractBody(request), unavailable: settled.reason };
+  }
   if (settled.outcome !== "done") return settled;
   return { outcome: "done", extracted: settled.value };
 }
 
 /**
  * Computes the fallback of `request` in a new worker thread, under the bound its host gives it
- * (specs/web-fetch.md#extraction-worker): it is stopped like the extraction worker.
+ * (specs/web-fetch.md#extraction-worker): it is stopped like the extraction worker. When the worker
+ * is unavailable, the fallback runs in this thread, and `unavailable` says why.
  */
 export async function fallbackInWorker(
   request: FallbackRequest,
@@ -176,6 +301,9 @@ export async function fallbackInWorker(
       ? { text: message.text, notices: message.notices }
       : undefined,
   );
+  if (settled.outcome === "unavailable") {
+    return { outcome: "done", ...fallbackBody(request), unavailable: settled.reason };
+  }
   if (settled.outcome !== "done") return settled;
   return { outcome: "done", text: settled.value.text, notices: settled.value.notices };
 }

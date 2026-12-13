@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { extract } from "../lib/extract.ts";
 import {
@@ -186,4 +187,15 @@ test("5.10 an already aborted signal settles the fallback as aborted without a w
     timeoutMs: Number.POSITIVE_INFINITY,
   });
   assert.deepEqual(result, { outcome: "aborted" });
+});
+
+// specs/web-fetch.md#extraction-worker: a worker the tool stops before it is ready is not unavailable.
+test("5.10 a worker stopped at its bound before ready leaves its entry available", async () => {
+  const stopped = await extractInWorker(requestOf("html", article), { timeoutMs: 0 });
+  assert.deepEqual(stopped, { outcome: "timeout" });
+  // The stopped worker's exit reaches the host after the call settled; the next call starts after
+  // it, so an exit counted as a failure would make that call run in this thread.
+  await delay(300);
+  const result = await extractInWorker(requestOf("html", article), { timeoutMs: 20_000 });
+  assert.deepEqual(result, { outcome: "done", extracted: extract("html", article, URL_PAGE) });
 });

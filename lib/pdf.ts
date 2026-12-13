@@ -6,9 +6,8 @@
  * outside the page box.
  */
 
-import { Worker } from "node:worker_threads";
-
 import { WebFetchError, errorMessage } from "./errors.ts";
+import { startWorker, type WorkerEntry } from "./extract-worker.ts";
 import { cleanText } from "./text.ts";
 
 /** specs/web-fetch.md#pdf: at most this many pages are extracted. */
@@ -307,128 +306,208 @@ export function pagesToMarkdown(pages: readonly PdfPage[]): string {
   return markdown;
 }
 
-const WORKER_SOURCE = `
-import { parentPort } from "node:worker_threads";
-parentPort.on("message", async (message) => {
-  try {
-    const pdfjs = await import(message.moduleUrl);
-    const doc = await pdfjs.getDocumentProxy(message.bytes, { verbosity: 0 });
-    const total = doc.numPages;
-    const limit = Math.min(total, message.pageLimit);
-    const showOps = ${JSON.stringify(SHOW_OPS)};
-    const runOps = ${JSON.stringify(RUN_OPS)};
-    for (let page = 1; page <= limit; page++) {
-      const p = await doc.getPage(page);
-      const view = p.view;
-      const tc = await p.getTextContent();
-      const items = [];
-      for (const item of tc.items) {
-        if (typeof item.str !== "string") continue;
-        items.push({ s: item.str, eol: item.hasEOL === true, t: [item.transform[4], item.transform[5]] });
-      }
-      const ol = await p.getOperatorList();
-      const runs = [];
-      const arg = (v) => {
-        if (typeof v === "number") return v;
-        if (typeof v !== "string" && v && typeof v[Symbol.iterator] === "function") {
-          return Array.from(v, (x) => Number(x));
-        }
-        return null;
-      };
-      for (let i = 0; i < ol.fnArray.length; i++) {
-        const op = ol.fnArray[i];
-        const a = ol.argsArray[i];
-        if (showOps.includes(op)) {
-          const glyphs = (op === 47 ? a && a[2] : a && a[0]) || [];
-          const s = Array.from(glyphs, (g) => (g && typeof g === "object" ? (g.unicode ?? "") : "")).join("");
-          runs.push({ op, s });
-        } else if (runOps.includes(op)) {
-          runs.push({ op, a: Array.from(a || []).map(arg) });
-        }
-      }
-      parentPort.postMessage({ type: "page", page, total, items, runs, view: Array.from(view) });
-    }
-    parentPort.postMessage({ type: "done", total });
-  } catch (error) {
-    parentPort.postMessage({ type: "error", message: String(error && error.message ? error.message : error) });
-  }
-});
-`;
+/** The PDF worker's entry (specs/web-fetch.md#package). */
+const ENTRY = new URL("./pdf-worker.mjs", import.meta.url);
 
-interface WorkerMessage {
-  type: "page" | "done" | "error";
-  page?: number;
-  total?: number;
-  items?: RawItem[];
-  runs?: RawRun[];
-  view?: readonly [number, number, number, number];
-  message?: string;
+/** specs/web-fetch.md#extraction-worker: the notice of a PDF text extraction run in this thread. */
+export const noticeInThread = (reason: string): string =>
+  `PDF text extraction ran in the tool's thread: workers are unavailable (${reason}); a long PDF can delay the session.`;
+
+/** One page as PDF.js gives it: its items, its operator runs and its visible box. */
+export interface RawPage {
+  readonly page: number;
+  readonly total: number;
+  readonly items: readonly RawItem[];
+  readonly runs: readonly RawRun[];
+  readonly view: readonly [number, number, number, number];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isIterable(value: unknown): value is Iterable<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Symbol.iterator in value &&
+    typeof value[Symbol.iterator] === "function"
+  );
+}
+
+/** An operator argument: a number, a matrix or box as numbers, or null for anything else. */
+function argOf(value: unknown): number | number[] | null {
+  if (typeof value === "number") return value;
+  if (isIterable(value)) return Array.from(value, (item) => Number(item));
+  return null;
+}
+
+/** The Unicode of a show-text run's glyphs. */
+function glyphText(glyphs: unknown): string {
+  if (!Array.isArray(glyphs)) return "";
+  let text = "";
+  for (const glyph of glyphs) {
+    if (isRecord(glyph) && typeof glyph.unicode === "string") text += glyph.unicode;
+  }
+  return text;
 }
 
 /**
- * Extracts the PDF's pages (specs/web-fetch.md#pdf). The worker stops at `timeoutMs`; on the abort signal the
- * call ends with `WebFetch: cancelled`.
+ * Reads the first `pageLimit` pages of a PDF with PDF.js, giving each to `onPage` in order, and
+ * returns the document's page count. `halted` is asked before each page: once it is true, no
+ * further page is read. The PDF worker runs it, and this thread when the worker is unavailable
+ * (specs/web-fetch.md#extraction-worker).
+ */
+export async function readPages(
+  bytes: Uint8Array,
+  pageLimit: number,
+  onPage: (page: RawPage) => void,
+  halted: () => boolean = () => false,
+): Promise<number> {
+  const { getDocumentProxy } = await import("unpdf");
+  const doc = await getDocumentProxy(bytes, { verbosity: 0 });
+  const total = doc.numPages;
+  const limit = Math.min(total, pageLimit);
+  for (let page = 1; page <= limit && !halted(); page++) {
+    const proxy = await doc.getPage(page);
+    const content = await proxy.getTextContent();
+    const items: RawItem[] = [];
+    for (const item of content.items) {
+      if (!("str" in item) || typeof item.str !== "string") continue;
+      const origin: unknown[] = Array.isArray(item.transform) ? item.transform : [];
+      items.push({
+        s: item.str,
+        eol: item.hasEOL,
+        t: [Number(origin[4]), Number(origin[5])],
+      });
+    }
+    const list = await proxy.getOperatorList();
+    const runs: RawRun[] = [];
+    list.fnArray.forEach((op, index) => {
+      const args: unknown = list.argsArray[index];
+      const a: unknown[] = Array.isArray(args) ? args : [];
+      if (SHOW_OPS.includes(op)) {
+        runs.push({ op, s: glyphText(op === 47 ? a[2] : a[0]) });
+      } else if (RUN_OPS.includes(op)) {
+        runs.push({ op, a: a.map(argOf) });
+      }
+    });
+    const [x0 = 0, y0 = 0, x1 = 612, y1 = 792] = proxy.view;
+    onPage({ page, total, items, runs, view: [x0, y0, x1, y1] });
+  }
+  return total;
+}
+
+/** A message of the PDF worker, after `ready`. */
+type WorkerMessage =
+  | ({ readonly type: "page" } & RawPage)
+  | { readonly type: "done"; readonly total: number }
+  | { readonly type: "error"; readonly message: string };
+
+function isWorkerMessage(value: unknown): value is WorkerMessage {
+  if (!isRecord(value)) return false;
+  if (value.type === "page") {
+    return (
+      typeof value.page === "number" &&
+      Array.isArray(value.items) &&
+      Array.isArray(value.runs) &&
+      Array.isArray(value.view)
+    );
+  }
+  if (value.type === "done") return typeof value.total === "number";
+  return value.type === "error" && typeof value.message === "string";
+}
+
+/**
+ * Extracts the PDF's pages (specs/web-fetch.md#pdf) in the PDF worker, or in this thread when the
+ * worker is unavailable, `unavailable` then saying why (specs/web-fetch.md#extraction-worker). The
+ * extraction stops at `timeoutMs`; on the abort signal the call ends with `WebFetch: cancelled`.
  */
 export async function extractPdf(
   bytes: Buffer,
-  options: { timeoutMs: number; signal?: AbortSignal | undefined; pageLimit?: number },
-): Promise<PdfExtraction> {
+  options: {
+    timeoutMs: number;
+    signal?: AbortSignal | undefined;
+    pageLimit?: number;
+    /** The test seam of specs/web-fetch.md#test-seam: the entry the worker starts from. */
+    entry?: WorkerEntry | undefined;
+  },
+): Promise<PdfExtraction & { readonly unavailable?: string }> {
   const pageLimit = options.pageLimit ?? PAGE_LIMIT;
-  const moduleUrl = String(import.meta.resolve("unpdf"));
-  let worker: Worker | undefined;
-  const stop = (): void => {
-    worker?.terminate();
-    worker = undefined;
-  };
-  options.signal?.addEventListener("abort", stop, { once: true });
+  const { signal } = options;
+  if (signal?.aborted === true) throw new WebFetchError("cancelled", "WebFetch: cancelled");
   const pages: PdfPage[] = [];
-  try {
-    const thread = new Worker(WORKER_SOURCE, { eval: true });
-    worker = thread;
-    const result = await new Promise<PdfExtraction>((resolve, reject) => {
-      let timer: NodeJS.Timeout | undefined;
-      const settle = (value: PdfExtraction): void => {
-        if (timer !== undefined) clearTimeout(timer);
-        resolve(value);
-      };
-      if (options.timeoutMs !== Infinity) {
-        timer = setTimeout(
-          () => settle({ pages, total: undefined, outcome: "timeout" }),
-          options.timeoutMs,
-        );
-      }
-      const onAbort = (): void => {
-        if (timer !== undefined) clearTimeout(timer);
-        reject(new WebFetchError("cancelled", "WebFetch: cancelled"));
-      };
-      options.signal?.addEventListener("abort", onAbort, { once: true });
-      thread.on("message", (message: WorkerMessage) => {
-        if (message.type === "page" && message.items !== undefined && message.runs !== undefined) {
-          const view = message.view ?? ([0, 0, 612, 792] as const);
-          pages.push({
-            page: message.page ?? pages.length + 1,
-            text: pageText(message.items, message.runs, view),
-          });
-        } else if (message.type === "done") {
-          const stopped = pages.length < (message.total ?? 0) ? "page-limit" : "complete";
-          settle({ pages, total: message.total, outcome: stopped });
-        } else if (message.type === "error") {
-          settle({
-            pages,
-            total: undefined,
-            outcome: "failed",
-            reason: message.message ?? "the extraction failed",
-          });
-        }
-      });
-      thread.on("error", (error: unknown) => {
-        settle({ pages, total: undefined, outcome: "failed", reason: errorMessage(error) });
-      });
-      thread.postMessage({ moduleUrl, bytes, pageLimit });
+  const addPage = (raw: RawPage): void => {
+    pages.push({ page: raw.page, text: pageText(raw.items, raw.runs, raw.view) });
+  };
+  const ended = (total: number): PdfExtraction => ({
+    pages,
+    total,
+    outcome: pages.length < total ? "page-limit" : "complete",
+  });
+  const failed = (reason: string): PdfExtraction => ({
+    pages,
+    total: undefined,
+    outcome: "failed",
+    reason,
+  });
+  return new Promise((resolve, reject) => {
+    let timer: NodeJS.Timeout | undefined;
+    let stopWorker: (() => void) | undefined;
+    let unavailable: string | undefined;
+    // Once true, nothing more is taken: the worker is stopped, or the in-thread reading reads no
+    // further page.
+    let over = false;
+    const finish = (action: () => void): void => {
+      if (over) return;
+      over = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      stopWorker?.();
+      action();
+    };
+    const settle = (value: PdfExtraction): void =>
+      finish(() => resolve(unavailable === undefined ? value : { ...value, unavailable }));
+    const onAbort = (): void =>
+      finish(() => reject(new WebFetchError("cancelled", "WebFetch: cancelled")));
+    const inThread = (reason: string): void => {
+      unavailable = reason;
+      // PDF.js may take over the bytes it is given; the body is still to be stored.
+      readPages(
+        new Uint8Array(bytes),
+        pageLimit,
+        (raw) => {
+          if (!over) addPage(raw);
+        },
+        () => over,
+      ).then(
+        (total) => settle(ended(total)),
+        (error: unknown) => settle(failed(errorMessage(error))),
+      );
+    };
+
+    if (options.timeoutMs !== Infinity) {
+      timer = setTimeout(
+        () => settle({ pages, total: undefined, outcome: "timeout" }),
+        options.timeoutMs,
+      );
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const started = startWorker(options.entry ?? ENTRY, "PDF worker", {
+      message(message) {
+        if (!isWorkerMessage(message)) return;
+        if (message.type === "page") addPage(message);
+        else if (message.type === "done") settle(ended(message.total));
+        else settle(failed(message.message));
+      },
+      failed: (reason) => settle(failed(reason)),
+      unavailable: inThread,
     });
-    return result;
-  } finally {
-    if (options.signal !== undefined) options.signal.removeEventListener("abort", stop);
-    stop();
-  }
+    if ("unavailable" in started) {
+      inThread(started.unavailable);
+      return;
+    }
+    stopWorker = started.stop;
+    started.worker.postMessage({ bytes, pageLimit });
+  });
 }

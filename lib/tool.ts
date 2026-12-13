@@ -38,7 +38,12 @@ import {
   type TimeoutStage,
 } from "./errors.ts";
 import { extract } from "./extract.ts";
-import { extractInWorker, fallbackInWorker } from "./extract-worker.ts";
+import {
+  extractInWorker,
+  fallbackInWorker,
+  noticeInThread,
+  type WorkerEntry,
+} from "./extract-worker.ts";
 import { timeoutNotice, type FallbackKind } from "./fallback.ts";
 import { fetchPage, systemResolver, type FetchResponse, type Resolver } from "./http.ts";
 import { chooseLocation, relativeUnder, type CacheLocation } from "./location.ts";
@@ -50,6 +55,7 @@ import {
   EXTRACTION_BUDGET_MS,
   extractPdf,
   noticeFailed,
+  noticeInThread as pdfNoticeInThread,
   pagesToMarkdown,
 } from "./pdf.ts";
 import type { Registry } from "./reformat.ts";
@@ -181,6 +187,8 @@ export interface WebFetchOptions {
   readonly stall?: Stage;
   /** The host's event bus, for pi-dent's extension task API (specs/web-fetch.md#reuse). */
   readonly events?: EventBus;
+  /** The entry each kind of worker starts from (specs/web-fetch.md#extraction-worker). */
+  readonly workers?: { readonly extract?: WorkerEntry; readonly pdf?: WorkerEntry };
 }
 
 export interface CallContext {
@@ -486,6 +494,8 @@ export interface ExtractInput {
   readonly hasEntry: boolean;
   /** specs/web-fetch.md#test-seam: the extraction never ends, while its fallback still runs. */
   readonly stall: boolean;
+  /** specs/web-fetch.md#test-seam: the entry the extraction and fallback workers start from. */
+  readonly entry?: WorkerEntry | undefined;
 }
 
 /**
@@ -560,12 +570,17 @@ async function extractedBy(
       finalUrl: input.finalUrl,
     },
     // A bound already behind the call stops the worker at once.
-    { signal, timeoutMs: Math.max(0, workerMs), stall: input.stall },
+    { signal, timeoutMs: Math.max(0, workerMs), stall: input.stall, entry: input.entry },
   );
   if (extraction.outcome === "aborted") throw cancelledError();
   if (extraction.outcome === "done") {
     const { markdown, title, notices } = extraction.extracted;
-    return { outcome: "extracted", markdown, title, notices };
+    return {
+      outcome: "extracted",
+      markdown,
+      title,
+      notices: withInThread(extraction.unavailable, notices),
+    };
   }
   // The worker was stopped at its bound (specs/web-fetch.md#extraction-worker): the call read an
   // entry, so it fails with the timeout naming `extract` and the entry is left as it stands.
@@ -574,10 +589,23 @@ async function extractedBy(
   // one not done at the deadline is stopped, and the stage fails naming `extract`.
   const fallback = await fallbackInWorker(
     { kind, body: input.body, contentType: input.contentType },
-    { signal, timeoutMs: Number.POSITIVE_INFINITY },
+    { signal, timeoutMs: Number.POSITIVE_INFINITY, entry: input.entry },
   );
   if (fallback.outcome !== "done") throw cancelledError();
-  return { outcome: "fallback", kind, markdown: fallback.text, notices: fallback.notices };
+  return {
+    outcome: "fallback",
+    kind,
+    markdown: fallback.text,
+    notices: withInThread(fallback.unavailable, fallback.notices),
+  };
+}
+
+/** specs/web-fetch.md#extraction-worker: work run in this thread gets its notice first. */
+function withInThread(
+  unavailable: string | undefined,
+  notices: readonly string[],
+): readonly string[] {
+  return unavailable === undefined ? notices : [noticeInThread(unavailable), ...notices];
 }
 
 /** The `write` stage (specs/web-fetch.md#writing): a write cut by its signal fails with the stage's timeout. */
@@ -629,7 +657,7 @@ async function fetchAndStore(
     let markdown = "";
     if (kind === "pdf") {
       markdown = await clock.run("extract", { deadline: true }, (signal) =>
-        pdfMarkdown(response.body, notices, signal, clock),
+        pdfMarkdown(response.body, notices, signal, clock, options.workers?.pdf),
       );
     }
     const meta: Meta = {
@@ -674,6 +702,7 @@ async function fetchAndStore(
         // when the call read no entry; with one it fails the call, which serves the stale copy.
         hasEntry: previous !== undefined,
         stall: clock.stall === "extract",
+        entry: options.workers?.extract,
       },
       signal,
       clock.untilReserve(),
@@ -722,9 +751,16 @@ async function pdfMarkdown(
   notices: string[],
   signal: AbortSignal,
   clock: CallClock,
+  entry: WorkerEntry | undefined,
 ): Promise<string> {
   const timeoutMs = Math.min(EXTRACTION_BUDGET_MS - clock.elapsed(), clock.untilReserve());
-  const extraction = await extractPdf(body, { timeoutMs: Math.max(0, timeoutMs), signal });
+  const extraction = await extractPdf(body, {
+    timeoutMs: Math.max(0, timeoutMs),
+    signal,
+    entry,
+  });
+  // specs/web-fetch.md#extraction-worker: the PDF worker was unavailable.
+  if (extraction.unavailable !== undefined) notices.push(pdfNoticeInThread(extraction.unavailable));
   if (extraction.outcome === "failed") {
     notices.push(noticeFailed(extraction.reason ?? "the extraction failed"));
   }
