@@ -10,7 +10,6 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import { CHANNEL } from "../../lib/extension-task.ts";
 import {
   CompletionPlaces,
   standaloneComplete,
@@ -18,6 +17,9 @@ import {
   type ProgressUpdate,
   type Registry,
 } from "../../lib/reformat.ts";
+
+/** The channel pi-dent answers on (extension-task-api.md §1). */
+const CHANNEL = "pi-dent:extension-task:v2";
 
 /** The stop grace (extension-task-api.md §4.7). */
 export const STOP_GRACE_MS = 1000;
@@ -127,7 +129,7 @@ export function taskBus(options: BusOptions) {
   const requests: Record<string, unknown>[] = [];
   const jobs: FakeJob[] = [];
   const internals = new Map<FakeJob, Internal>();
-  /** `start tN` when a job's `run` is called, `end tN` when its `onEnd` is. */
+  /** `start tN` when a job's worker starts, `end tN` when its `onEnd` has returned. */
   const log: string[] = [];
   const endErrors: unknown[] = [];
   // pi-dent runs jobs and `onEnd` outside the emitting call's async context.
@@ -172,13 +174,13 @@ export function taskBus(options: BusOptions) {
       detached(() => {
         void job.settled.then((value) => {
           const end: EndCall = { ...value, started: job.started, terminated };
-          log.push(`end ${job.taskId}`);
           let returned: unknown;
           try {
             returned = internal.onEnd?.(end);
           } catch (error) {
             endErrors.push(error);
           }
+          log.push(`end ${job.taskId}`);
           for (const next of jobs) {
             if (next.queuedAfter === job) queueMicrotask(() => detached(() => start(of(next))));
           }
@@ -196,6 +198,7 @@ export function taskBus(options: BusOptions) {
     if (internal.workerStarted || internal.left) return;
     internal.workerStarted = true;
     const { job } = internal;
+    log.push(`start ${job.taskId}`);
     const given = options.modules?.[job.module];
     const loaded =
       given === undefined
@@ -231,7 +234,6 @@ export function taskBus(options: BusOptions) {
         };
         job.started = true;
         called += 1;
-        log.push(`start ${job.taskId}`);
         return Promise.resolve()
           .then(() => run(structuredClone(job.input), controller))
           .then(

@@ -806,6 +806,9 @@ test("kill: a call while the entry's job is stopping registers a queued job that
   fake.kill(first);
   const result = await s.go({}, { events: fake.bus });
   assert.deepEqual(result.details.task, { taskId: "t2", joined: false });
+  // `find`'s input of a stopping job is not the running task's: nothing is stopped.
+  assert.equal(fake.actions().includes("cancel"), false);
+  assert.deepEqual(result.details.notices, []);
   const queued = fake.jobs[1];
   assert.ok(queued !== undefined);
   assert.equal(queued.queuedAfter, first);
@@ -1168,11 +1171,15 @@ test("termination: onEnd breaks the job's .lock and .lock.break at once, writes 
   const onEnd = fake.requests.find((request) => request.action === "register")?.onEnd as (
     end: unknown,
   ) => Promise<void>;
-  // While the job is live, the handler breaks its locks and writes nothing.
-  await writeFile(lock, jobRecord(jobId));
+  // While the job is live, the handler breaks its `.lock.break` and writes nothing.
   await writeFile(breaking, jobRecord(jobId));
   await onEnd({ status: "cancelled", result: "early", started: true, terminated: true });
-  assert.deepEqual([await exists(lock), await exists(breaking)], [false, false]);
+  assert.equal(await exists(breaking), false);
+  assert.equal((await s.meta()).reformat.state, "running");
+  // For a job that never started, it breaks its `.lock` and takes no hold.
+  await writeFile(lock, jobRecord(jobId));
+  await onEnd({ status: "cancelled", result: "early", started: false, terminated: false });
+  assert.equal(await exists(lock), false);
   assert.equal((await s.meta()).reformat.state, "running");
   // Its worker is terminated with a fresh `.lock` of its jobId left: broken at once, well within `lockLease`.
   await writeFile(lock, jobRecord(jobId));

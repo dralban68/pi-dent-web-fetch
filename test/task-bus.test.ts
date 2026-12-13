@@ -7,10 +7,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { CHANNEL } from "../lib/extension-task.ts";
 import { stubRegistry } from "./helpers.ts";
 import { STOP_GRACE_MS, taskBus, type JobModule, type Settlement } from "./helpers/task-bus.ts";
 
+const CHANNEL = "pi-dent:extension-task:v2";
 const MODULE = "file:///fake/job.ts";
 const registry = stubRegistry(() => ({ text: "" })).registry;
 
