@@ -111,7 +111,7 @@ the tenth of the timeout)
 ([deadline, cancellation and size cap](#timeout-and-cap)), `chunk`
 ([completion](#completion)), `heartbeat`, `budget` and `stop` ([task](#reformat-task)), `orphan`
 ([reuse and resume](#reuse)), and `lockRefresh` and `lockLease` ([entry lock](#entry-lock));
-`chunk`, `heartbeat`, `budget`, `stop`, `lockRefresh` and `lockLease` reach a task through its
+`chunk`, `heartbeat`, `budget`, `stop`, `orphan`, `lockRefresh` and `lockLease` reach a task through its
 job input ([task](#reformat-task)). `identity`, `{ pid, thread }`, replaces the process id
 (`process.pid`) and thread id (`threadId` of `node:worker_threads`) of the holder records of
 [entry lock](#entry-lock), and the process id of `reformat.pid`
@@ -1286,20 +1286,20 @@ that does nothing, and the `complete` of [completion](#completion).
 
 The job input is a JSON object:
 
-| Field          | Type           | Value                                                                                                                                                                                                             |
-| -------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `jobId`        | string         | A random UUID, new for each task                                                                                                                                                                                  |
-| `entry`        | string         | The entry key                                                                                                                                                                                                     |
-| `canonicalUrl` | string         | [canonical URL](#canonical-url)                                                                                                                                                                                   |
-| `model`        | string         | The reformat model string                                                                                                                                                                                         |
-| `provider`     | string         | The resolved model's `provider`                                                                                                                                                                                   |
-| `id`           | string         | The resolved model's `id`                                                                                                                                                                                         |
-| `maxTokens`    | number         | The resolved model's `maxTokens`                                                                                                                                                                                  |
-| `reasoning`    | string or null | The reasoning level when it is set and not `off`, else null                                                                                                                                                       |
-| `budget`       | number         | The task's budget in ms                                                                                                                                                                                           |
-| `sourceSha256` | string         | `extractedSha256` of the entry the call read                                                                                                                                                                      |
-| `pid`          | integer        | This process's id (`identity` of [test seam](#test-seam))                                                                                                                                                         |
-| `limits`       | object         | `chunk`, `heartbeat`, `stop`, `lockRefresh` and `lockLease`, each an integer of ms, at least 1: the call's `limits` ([test seam](#test-seam)) rounded up to a whole millisecond, else the duration's stated value |
+| Field          | Type           | Value                                                                                                                                                                                                                       |
+| -------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `jobId`        | string         | A random UUID, new for each task                                                                                                                                                                                            |
+| `entry`        | string         | The entry key                                                                                                                                                                                                               |
+| `canonicalUrl` | string         | [canonical URL](#canonical-url)                                                                                                                                                                                             |
+| `model`        | string         | The reformat model string                                                                                                                                                                                                   |
+| `provider`     | string         | The resolved model's `provider`                                                                                                                                                                                             |
+| `id`           | string         | The resolved model's `id`                                                                                                                                                                                                   |
+| `maxTokens`    | number         | The resolved model's `maxTokens`                                                                                                                                                                                            |
+| `reasoning`    | string or null | The reasoning level when it is set and not `off`, else null                                                                                                                                                                 |
+| `budget`       | number         | The task's budget in ms                                                                                                                                                                                                     |
+| `sourceSha256` | string         | `extractedSha256` of the entry the call read                                                                                                                                                                                |
+| `pid`          | integer        | This process's id (`identity` of [test seam](#test-seam))                                                                                                                                                                   |
+| `limits`       | object         | `chunk`, `heartbeat`, `stop`, `orphan`, `lockRefresh` and `lockLease`, each an integer of ms, at least 1: the call's `limits` ([test seam](#test-seam)) rounded up to a whole millisecond, else the duration's stated value |
 
 `run` MUST use nothing of the extension's main thread but its input and its controller; what the
 job module imports is [package](#package)'s.
