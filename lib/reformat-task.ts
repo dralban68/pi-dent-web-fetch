@@ -444,7 +444,7 @@ async function decide(
       toolCallId: input.toolCallId,
       module: JOB_MODULE,
       input: job,
-      // pi-dent does not wait for the promise; it never rejects.
+      // pi-dent does not wait for the promise; it rejects only to report failures with no UI.
       onEnd: (end) => detached(() => onJobEnd(input, job, bus, end)),
     });
     if (registered.warning !== undefined) {
@@ -479,7 +479,12 @@ async function decide(
 function startStandalone(input: StageInput, key: string, job: JobInput): void {
   const record: StandaloneTask = { input: job, stop: new AbortController() };
   runningTasks.set(key, record);
-  const notify = (line: string): void => input.notify?.(`pi-dent-web-fetch: ${line}`);
+  // specs/web-fetch.md#reformat-progress: with no UI, a process warning.
+  const notify = (line: string): void => {
+    const text = `pi-dent-web-fetch: ${line}`;
+    if (input.notify === undefined) process.emitWarning(text);
+    else input.notify(text);
+  };
   const complete = standaloneComplete(
     input.registry,
     input.instance.places,
@@ -522,7 +527,8 @@ function jobEnd(value: unknown): JobEnd {
 /**
  * The `onEnd` handler of a job (specs/web-fetch.md#reformat-task), on the main thread: breaks the
  * locks the job left, then records `interrupted` for a job that started and left `running` with no
- * task running for the entry; reports a job that could not start and every failure through `notify`.
+ * task running for the entry; reports a job that could not start and every failure through `notify`,
+ * or, when the registering call had no UI, by rejecting with them once done.
  */
 async function onJobEnd(
   input: StageInput,
@@ -530,8 +536,23 @@ async function onJobEnd(
   bus: EventBus,
   value: unknown,
 ): Promise<void> {
-  const end = jobEnd(value);
-  const notify = (line: string): void => input.notify?.(`pi-dent-web-fetch: ${line}`);
+  const failures: string[] = [];
+  await endJob(input, job, bus, jobEnd(value), (line) => {
+    if (input.notify === undefined) failures.push(line);
+    else input.notify(`pi-dent-web-fetch: ${line}`);
+  });
+  // pi-dent reports the rejection as its diagnostic.
+  if (failures.length > 0) throw new Error(failures.join("\n"));
+}
+
+/** The work of `onJobEnd`, each failure given to `notify`. */
+async function endJob(
+  input: StageInput,
+  job: JobInput,
+  bus: EventBus,
+  end: JobEnd,
+  notify: (line: string) => void,
+): Promise<void> {
   const paths = pathsOfEntry(job.entry);
   const scope = {
     identity: input.identity,

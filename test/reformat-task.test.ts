@@ -415,6 +415,38 @@ test("failures: a failing chunk write with a failing last write adds its line an
   assert.equal((await s.meta()).reformat.state, "running");
 });
 
+// specs/web-fetch.md#reformat-progress: with no UI, a failed last write of a standalone task is a process warning.
+test("failures: with no UI, a failing last write of a standalone task emits the text as a process warning", async (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("a folder the user cannot write needs a user that is not root");
+    return;
+  }
+  const gates = gated();
+  const s = await setup(t, 2, gates.reply);
+  const warnings: string[] = [];
+  const onWarning = (warning: Error): void => {
+    if (warning.message.startsWith("pi-dent-web-fetch: ")) warnings.push(warning.message);
+  };
+  process.on("warning", onWarning);
+  t.after(() => process.off("warning", onWarning));
+  await s.go();
+  await until(async () => (await s.meta()).reformat?.state === "running");
+  await chmod(s.dir, 0o500);
+  try {
+    gates.open(0);
+    await s.instance.idle();
+  } finally {
+    await chmod(s.dir, 0o700);
+  }
+  // `process.emitWarning` delivers on the next tick.
+  await turn();
+  assert.equal(warnings.length, 1);
+  assert.match(
+    warnings[0] ?? "",
+    new RegExp(`^pi-dent-web-fetch: Reformat of ${s.url} failed: cannot write the cache entry `),
+  );
+});
+
 // specs/web-fetch.md#reformat-task: a failed chunk-file write ends `failed`, recording `interrupted`.
 test("failures: a failing chunk-file write leaves interrupted with the failed line and the unreadable-file line", async (t) => {
   const s = await setup(t, 2);
@@ -1252,6 +1284,20 @@ test("termination: a job that could not start sends its notify warning and leave
   assert.deepEqual(warnings, [
     "pi-dent-web-fetch: Extension task could not start: the module exports no run function",
   ]);
+  assert.equal((await s.meta()).reformat, null);
+});
+
+// specs/web-fetch.md#reformat-task: with no UI, onEnd rejects with what it would have sent through notify.
+test("termination: with no UI, onEnd of a job that could not start rejects with its text", async (t) => {
+  const s = await setup(t, 1);
+  const fake = busFor(s, { modules: { [JOB_MODULE]: {} as JobModule } });
+  await s.go({}, { events: fake.bus });
+  const ended = await fake.jobs[0]?.ended;
+  assert.equal(ended?.started, false);
+  assert.deepEqual(
+    fake.endErrors.map((error) => (error instanceof Error ? error.message : error)),
+    ["Extension task could not start: the module exports no run function"],
+  );
   assert.equal((await s.meta()).reformat, null);
 });
 
