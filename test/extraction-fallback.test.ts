@@ -44,8 +44,12 @@ function hugePage(): string {
 const AT_EXTRACT = { deadline: 2000, reserve: 1500, idle: 10_000 } as const;
 /** The limits of the tests whose extraction is stalled rather than deep: the same worker bound. */
 const AT_STALL = { deadline: 2000, reserve: 1500, idle: 10_000 } as const;
-/** A `reserve` far smaller than the fallback's work: it cannot be done at the deadline. */
-const AT_FALLBACK = { deadline: 500, reserve: 10, idle: 10_000 } as const;
+/**
+ * A `reserve` far smaller than the fallback's work: it cannot be done at the deadline. The deadline
+ * leaves the fetch of a 10 MiB body ample room; the extraction is stalled, so its worker is stopped
+ * only `reserve` before the deadline.
+ */
+const AT_FALLBACK = { deadline: 2000, reserve: 10, idle: 10_000 } as const;
 
 const MARGIN_MS = 1000;
 const EXTRACTION_LINE = "Extraction: fallback (the full extraction timed out; refresh to retry)";
@@ -210,7 +214,9 @@ test("5.10 a refetch whose extraction outlasts the bound is served stale, its fi
 // specs/web-fetch.md#extraction-worker: a fallback not done at the deadline is stopped, and the call fails.
 test("5.10 a fallback not done at the deadline fails with the timeout error naming extract", async (t) => {
   const { cwd, url, resolve } = await setup(t, hugePage());
-  const outcome = await settle(call(cwd, { url }, { resolve, limits: AT_FALLBACK }));
+  const outcome = await settle(
+    call(cwd, { url }, { resolve, limits: AT_FALLBACK, stall: "extract" }),
+  );
   assert.ok(outcome.error !== undefined, "the call must fail");
   assert.match(outcome.error.message, /^WebFetch: timed out in extract after \d+\.\d s: http/);
   assert.ok(outcome.ms <= AT_FALLBACK.deadline + MARGIN_MS, `settled after ${outcome.ms} ms`);
