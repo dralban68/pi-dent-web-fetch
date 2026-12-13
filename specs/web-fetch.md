@@ -74,7 +74,9 @@ two segments when it starts with `@`, else its first — MUST be declared in `de
 A worker thread of the package gets plain Node, not the host's module loader, and Node does not
 strip TypeScript types under `node_modules`: each worker entry MUST be a plain JavaScript file of
 `lib/` that loads the package's TypeScript through `jiti`, and `jiti` MUST be declared in
-`dependencies` at an exact version.
+`dependencies` at an exact version. The worker entries are `lib/extract-worker.mjs`, for the
+extraction worker and its fallback, and `lib/pdf-worker.mjs`, for the PDF worker
+([extraction worker](#extraction-worker)); no worker is started from source text (`eval`).
 
 > Note (non-normative): a specifier that resolves only with the `devDependencies` installed, or
 > a peer entry point the host does not expose, works in a development checkout and fails a clean
@@ -94,6 +96,7 @@ The library MUST provide a factory that builds the tool from these options:
 | `limits`           | an object of numbers, each a duration in ms                             | each duration's stated value                   |
 | `stall`            | a stage name of [deadline, cancellation and size cap](#timeout-and-cap) | none                                           |
 | `events`           | an event bus: an object with `emit(channel, data)`                      | none: every reformat task runs standalone      |
+| `workers`          | an object of optional `extract` and `pdf`, each a file URL or a path    | each key the entry of [package](#package)      |
 
 A key of `limits` replaces the duration this spec names with that key in code font: `deadline`,
 the default of the `timeout` parameter, `idle` and `reserve` (which then applies as given, without
@@ -102,6 +105,9 @@ the tenth of the timeout)
 ([completion](#completion)), `heartbeat` and `budget` ([task](#reformat-task)) and `orphan`
 ([reuse and resume](#reuse)). With `stall`, the work of the named stage never ends and ignores its
 signal; for `extract`, that work is the extraction in its worker, not the fallback
+([extraction worker](#extraction-worker)), and an extraction in the thread of `execute` does
+not stall. A key of `workers` replaces the entry the tool starts the worker of that kind from:
+`extract` for the extraction worker and its fallback, `pdf` for the PDF worker
 ([extraction worker](#extraction-worker)).
 
 An address in `allowedAddresses`, compared after normalisation to its canonical text form, is
@@ -242,6 +248,10 @@ that ignores its signal included, with the outcome stated above for that stage.
 Within 1000 ms of the caller's abort signal, at any stage, the call ends with the
 tool error `WebFetch: cancelled` and serves no stale copy. A running reformat task goes on
 ([task](#reformat-task)).
+
+Work that runs in the thread of `execute` because its worker is unavailable
+([extraction worker](#extraction-worker)) delays the watchdog and the end on the abort signal
+until that work ends, for a PDF at most until the page being read ends.
 
 The response body, counted in bytes after content decoding (`gzip`, `deflate`, `br`), MUST NOT
 exceed its cap: 10485760 bytes (10 MiB, inclusive) when the media type is one of the text kinds of
@@ -645,11 +655,14 @@ At most the first 100 pages are extracted; a document with more pages gets the n
 `PDF text extraction stopped at 100 pages.`, and the pages extracted are kept.
 
 Extraction is the `extract` stage of [deadline, cancellation and size cap](#timeout-and-cap) and
-runs in a worker thread ([extraction worker](#extraction-worker)), because PDF.js ignores
-cancellation. When the worker is stopped at its bound, the pages extracted so far are kept, and the
-call adds the notice `PDF text extraction timed out; the pages extracted so far are kept.`
+runs in a worker thread, the PDF worker ([extraction worker](#extraction-worker)), because PDF.js
+ignores cancellation. When the worker is stopped at its bound, the pages extracted so far are
+kept, and the call adds the notice
+`PDF text extraction timed out; the pages extracted so far are kept.` An extraction in the thread
+of `execute` ([extraction worker](#extraction-worker)) has the same outcomes: at its bound, and
+on the abort signal, it reads no further page.
 
-When the document does not parse, or the worker fails, the file
+When the document does not parse, or the worker fails after it was ready, the file
 is kept, the extraction is empty, and the call adds the notice
 `PDF text extraction failed (<reason>); the file is kept without text.` These are not tool errors.
 When no page yields text, for example a scanned PDF, the file is kept, the extraction is empty, and
@@ -694,10 +707,27 @@ runs, the abort signal, the bounds and the watchdog of
 within 1000 ms. The extraction a worker returns is the one the same input gives on any thread.
 
 The tool MUST stop the worker `reserve` before the deadline, and on the abort signal. A worker
-that cannot start, throws or exits on its own fails the call with the tool error
+that throws or exits on its own after it was ready fails the call with the tool error
 `WebFetch: extracting <final URL> failed: <reason>`; for a PDF, [PDF](#pdf) states that outcome
 and that of a worker stopped at its bound instead. Data text ([data text](#data-text)) needs no
 worker.
+
+The tool starts each worker from its entry ([package](#package)), which MUST post the message
+`{ "type": "ready" }` once its modules have loaded, for the PDF worker PDF.js included, before
+any other message. A worker is
+unavailable when its construction throws, or when it emits an error or exits before it posted
+`ready`; a worker stopped by the tool is not. The tool MUST then record its entry as unavailable,
+with the reason, for the rest of the process, and MUST NOT start a worker from that entry again:
+that call and every later one run the work in the thread of `execute` instead, with the result
+the worker would give. `<reason>` is the message of the error thrown or emitted, or
+`the worker exited with code <code> before it was ready`. Before the work's own notices, the call
+adds the notice
+`Extraction ran in the tool's thread: workers are unavailable (<reason>); a slow page can delay the session.`
+for the extraction and the fallback, and
+`PDF text extraction ran in the tool's thread: workers are unavailable (<reason>); a long PDF can delay the session.`
+for a PDF. An extraction or fallback in the thread of `execute` runs to its end and its result is
+used; one that throws fails the call with the tool error above. [Deadline, cancellation and size
+cap](#timeout-and-cap) and [known limits](#known-limits) state what this delays.
 
 For HTML, Markdown and plain text, a worker stopped at its bound has one of two outcomes:
 
@@ -709,8 +739,9 @@ For HTML, Markdown and plain text, a worker stopped at its bound has one of two 
   `<seconds>` as in [deadline, cancellation and size cap](#timeout-and-cap) and `<what>` being
   `plain text without structure` for HTML, else `the body with its embedded HTML unsanitized`.
 
-The fallback MUST run in a new worker thread, under the signal of the `extract` stage: a fallback
-not done at the deadline is stopped, and the call fails with the timeout error naming `extract`.
+The fallback MUST run in a new worker thread, unless that worker is unavailable, under the signal
+of the `extract` stage: a fallback not done at the deadline is stopped, and the call fails with
+the timeout error naming `extract`.
 
 For a Markdown or plain-text body, the fallback is the decoded body with text cleaning
 ([text cleaning](#text-cleaning)) applied, and nothing else: no tag is removed.
@@ -838,6 +869,13 @@ attribute, a style or a class is kept, and the call's notice says so.
 
 In a PDF, text hidden by its colour, white on white for example, is kept: checking colour needs
 rendering, which the tool does not do. Text in annotations and form fields is not extracted.
+
+Work in the thread of `execute`, on a host where workers are unavailable
+([extraction worker](#extraction-worker)), cannot be interrupted: an extraction or fallback runs
+to its end and a PDF extraction to the end of the page it reads, past the deadline included, and
+the thread,
+with the session it serves, is busy until then. The call then settles as
+[deadline, cancellation and size cap](#timeout-and-cap) decides.
 
 ## 7. Reformat {#reformat}
 
@@ -1381,6 +1419,11 @@ outlasts the bound, served `stale` with the entry's files unchanged; a fallback 
 deadline, failing with the timeout error naming `extract`; the same page ended within 1000 ms by
 the abort signal; a timer of the test firing on time while an extraction runs; a Markdown body
 with embedded HTML extracted to the same text as before; and a failing worker's tool error.
+Through `workers` of [test seam](#test-seam), for the extraction worker and the PDF worker, an
+entry that throws before `ready` and one whose construction throws MUST each give a call served
+in the thread of `execute`, with the extraction or the PDF text the worker gives and the notice of
+[extraction worker](#extraction-worker); a second call with that entry MUST start no worker from
+it and add the same notice.
 
 Reformat task tests MUST pass a fake event bus as `events` that answers `probe`, `find` and
 `register` as [reuse and resume](#reuse) describes, calls `run` with a controller, and records
@@ -1437,7 +1480,9 @@ or another test MUST statically scan `index.ts` and the files of `lib/` and asse
 bare specifier stated as a string literal — `node:` and relative paths excepted — names a
 package declared in `dependencies` or `peerDependencies`. A manifest test MUST start the
 extraction worker from its entry in a copy of the package installed under a `node_modules`
-folder that holds the packages of `dependencies` only, and get an HTML extraction back.
+folder that holds the packages of `dependencies` only, and get its `ready` message and an HTML
+extraction back; and likewise start the PDF worker from its entry there and get its `ready`
+message and the text of a PDF back.
 
 ## 11. Normative references {#normative-references}
 
@@ -1514,6 +1559,11 @@ folder that holds the packages of `dependencies` only, and get an HTML extractio
 - SVG and the other media types of the [stored files](#stored-files) map are stored, never decoded, cleaned or previewed.
 - `unpdf` bundles PDF.js; the extraction output is fixed by its pinned version, and a version bump
   can change extraction output.
+- A worker that fails after `ready` for a reason of its host, a module it loads only for its work
+  that does not resolve for example, fails the call ([extraction worker](#extraction-worker)) or
+  the PDF's text ([PDF](#pdf)) instead of moving the work to the thread of `execute`; and a
+  worker entry found unavailable stays so until the process ends, even when the cause was
+  passing.
 - The refusal of [location](#cache-location) compares resolved paths as text: a symbolic link to cwd, the home
   folder or the root, or a path differing only in letter case on a case-insensitive file system, is
   not refused.
