@@ -33,6 +33,7 @@ import type { CacheLocation } from "../lib/location.ts";
 import {
   EntryLockError,
   LockWaitEnded,
+  breakJobLocks,
   withEntryLock,
   withHolds,
   type HoldScope,
@@ -361,6 +362,50 @@ test("4.6 a write within a read hold that took no lock fails its check and renam
   assert.ok(failure instanceof EntryLockError);
   assert.equal(failure.reason, "the lock was lost");
   assert.deepEqual(await readdir(paths.dir), []);
+});
+
+// specs/web-fetch.md#entry-lock: before each removal that a write makes, the holder checks `.lock`.
+test("4.6 a holder whose .lock another record replaced after its renames removes no stray stored file", async (t) => {
+  const s = await stored(t);
+  const stray = join(s.paths.dir, "file.bin");
+  await writeFile(stray, "stored");
+  const rename = fsp.rename;
+  mock.method(fsp, "rename", async (from: string, to: string) => {
+    await rename(from, to);
+    if (to === s.paths.meta) await writeFile(s.lock, foreign());
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const failure = await writeEntryFiles(s.location, s.paths, {
+    extracted: "second\n",
+    content: "other\n",
+    meta: fixture({ bytes: 7 }),
+  }).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  assert.ok(failure instanceof EntryLockError);
+  assert.equal(failure.reason, "the lock was lost");
+  assert.equal(await readFile(stray, "utf8"), "stored", "no removal after the replaced .lock");
+  assert.equal(await readFile(s.lock, "utf8"), foreign(), "another's .lock is not removed");
+});
+
+// specs/web-fetch.md#entry-lock: the onEnd handler breaks its job's `.lock` one breaker at a time.
+test("4.6 breakJobLocks waits while another breaker's .lock.break is alive, then breaks the job's .lock", async (t) => {
+  const s = await stored(t);
+  const record = { pid: 1, thread: 1, job: "job-1", token: "t", takenAt: new Date().toISOString() };
+  await writeFile(s.lock, JSON.stringify(record));
+  await writeFile(`${s.lock}.break`, foreign(888_888));
+  const start = performance.now();
+  await breakJobLocks(s.paths.dir, "job-1", { limits: { lockRefresh: 50, lockLease: 300 } });
+  assert.ok(performance.now() - start >= 250, "waited for the other breaker's .lock.break to die");
+  assert.deepEqual(
+    (await readdir(s.paths.dir)).filter((name) => name.startsWith(".lock")),
+    [],
+  );
 });
 
 // specs/web-fetch.md#writing: a call's write removes the temporary files a writer left behind.
