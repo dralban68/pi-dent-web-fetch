@@ -34,10 +34,12 @@ cannot steer the agent into the local network.
   is accepted only when a check proves its text, code and links unchanged. It runs only when a
   call passes `"action": "reformat"`; `web.reformatModel` just names the model. The call fetches
   the page as usual, returns it at once with a task ID, and the reformat goes on as a background
-  task of pi-dent, 4 chunks at a time, each finished chunk saved. Follow, wait for or kill it with
-  pi-dent's `Task` tool. `timeout` is the task's time budget; a task that runs out of it, or is
-  killed, resumes on the next `"action": "reformat"`. Without pi-dent the reformat runs in the
-  same process with no task; `meta.json` and the `Reformat:` line of later calls show its state.
+  task of pi-dent, in a worker thread pi-dent owns, 4 chunks at a time, each finished chunk saved.
+  Follow, wait for or kill it with pi-dent's `Task` tool. `timeout` is the task's time budget; a
+  task that runs out of it, or is killed, resumes on the next `"action": "reformat"`. Without
+  pi-dent, or when pi-dent's job workers are not available, the reformat runs in the same process
+  with no task; `meta.json` and the `Reformat:` line of later calls show its state. Reads and
+  writes of a cache entry take a lock file, `.lock`, shared by threads and processes.
 - **Limits:** `timeout` seconds per fetch call for fetch and extraction (default 300, no upper limit),
   10 s without progress in a network step; a call that passes one fails with an error naming the stage, or
   serves the old copy as `stale`. A new page whose extraction takes too long is served as plain text
