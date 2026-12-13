@@ -7,6 +7,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { closeSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { open, readFile, stat, unlink, utimes } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { threadId } from "node:worker_threads";
@@ -588,13 +589,114 @@ async function breakDead(taker: Taker, lockPath: string, judged: Buffer): Promis
   if (left !== undefined) throw new Error(`cannot remove ${breakPath}: ${left}`);
 }
 
+/** `inspect`, with synchronous calls. */
+function inspectNow(path: string, taker: Taker): Seen {
+  try {
+    const bytes = readFileSync(path);
+    const info = statSync(path);
+    const ended = taker.endedJob !== undefined && parseHolder(bytes)?.job === taker.endedJob;
+    return { bytes, dead: ended || Date.now() - info.mtimeMs > taker.leaseMs };
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return "gone";
+    throw error;
+  }
+}
+
+/** `removeIfUnchanged`, with synchronous calls. */
+function removeIfUnchangedNow(path: string, bytes: Buffer): void {
+  let now: Buffer;
+  try {
+    now = readFileSync(path);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return;
+    throw error;
+  }
+  if (!now.equals(bytes)) return;
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+}
+
+/** `create`, with synchronous calls. */
+function createNow(path: string, bytes: Buffer): "created" | "exists" | "missing" {
+  let fd: number;
+  try {
+    fd = openSync(path, "wx");
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "EEXIST") return "exists";
+    if (code === "ENOENT") return "missing";
+    throw error;
+  }
+  try {
+    writeFileSync(fd, bytes);
+  } catch (error) {
+    const reasons = [errorMessage(error)];
+    try {
+      closeSync(fd);
+    } catch (closing) {
+      reasons.push(errorMessage(closing));
+    }
+    try {
+      unlinkSync(path);
+    } catch (removing) {
+      reasons.push(`cannot remove ${path}: ${errorMessage(removing)}`);
+    }
+    throw new Error(reasons.join("; "));
+  }
+  closeSync(fd);
+  return "created";
+}
+
 /**
- * The `onEnd` handler's first step (specs/web-fetch.md#reformat-task): breaks, at once,
- * `.lock.break` and then `.lock` of the entry at `dir` when its record has `job` as `job`, the job's
- * worker having exited (specs/web-fetch.md#entry-lock). Waits at most twice `lockLease` for another
- * breaker; fails with `EntryLockError`.
+ * `breakDead` with no wait: `retry` once it broke `.lock`, or removed a `.lock.break` found gone or
+ * dead; `busy` while another breaker's live `.lock.break` holds it off.
  */
-export async function breakJobLocks(
+function breakDeadNow(taker: Taker, lockPath: string, judged: Buffer): "retry" | "busy" {
+  const breakPath = `${lockPath}.break`;
+  const mine = record(taker);
+  const made = createNow(breakPath, mine);
+  if (made === "missing") throw new Error(`the entry directory ${taker.dir} does not exist`);
+  if (made === "exists") {
+    const seen = inspectNow(breakPath, taker);
+    if (seen === "gone") return "retry";
+    if (!seen.dead) return "busy";
+    removeIfUnchangedNow(breakPath, seen.bytes);
+    return "retry";
+  }
+  // Held for no turn of the event loop: no renewal is due.
+  let failure: unknown;
+  try {
+    const again = inspectNow(lockPath, taker);
+    if (again !== "gone" && again.dead && again.bytes.equals(judged)) {
+      removeIfUnchangedNow(lockPath, judged);
+    }
+  } catch (error) {
+    failure = error;
+  }
+  try {
+    removeIfUnchangedNow(breakPath, mine);
+  } catch (error) {
+    // `.lock.break` left behind dies by its lease; the break fails rather than go on unreported.
+    failure ??= new Error(`cannot remove ${breakPath}: ${errorMessage(error)}`);
+  }
+  if (failure !== undefined) throw failure;
+  return "retry";
+}
+
+/** How many times the break with no wait goes on after a step that did not end it. */
+const BREAK_NOW_STEPS = 4;
+
+/**
+ * The `onEnd` handler's first step (specs/web-fetch.md#reformat-task): breaks `.lock.break` and
+ * then `.lock` of the entry at `dir` when its record has `job` as `job`, the job's worker having
+ * exited (specs/web-fetch.md#entry-lock), with synchronous calls, before it returns: a job queued
+ * behind it starts only after. Only while another breaker's live `.lock.break` holds it off does the
+ * promise wait, at most twice `lockLease`; it fails with `EntryLockError`.
+ */
+export function breakJobLocks(
   dir: string,
   job: string,
   scope: Pick<HoldScope, "identity" | "limits"> = {},
@@ -606,11 +708,35 @@ export async function breakJobLocks(
     job: null,
     refreshMs: scope.limits?.lockRefresh ?? LOCK_LIMITS.lockRefresh,
     leaseMs,
-    signal: AbortSignal.timeout(2 * leaseMs),
+    signal: undefined,
     endedJob: job,
   };
   const ofJob = (seen: Seen): seen is Exclude<Seen, "gone"> =>
     seen !== "gone" && parseHolder(seen.bytes)?.job === job;
+  try {
+    const breakPath = join(taker.dir, ".lock.break");
+    const held = inspectNow(breakPath, taker);
+    if (ofJob(held)) removeIfUnchangedNow(breakPath, held.bytes);
+    const lockPath = join(taker.dir, ".lock");
+    for (let step = 0; step < BREAK_NOW_STEPS; step += 1) {
+      const seen = inspectNow(lockPath, taker);
+      if (!ofJob(seen)) return Promise.resolve();
+      if (breakDeadNow(taker, lockPath, seen.bytes) === "busy") break;
+    }
+  } catch (error) {
+    return Promise.reject(
+      error instanceof EntryLockError ? error : new EntryLockError(taker.dir, errorMessage(error)),
+    );
+  }
+  // specs/web-fetch.md#entry-lock: the wait of the `onEnd` handler, twice `lockLease` from now.
+  return breakJobLocksWaiting({ ...taker, signal: AbortSignal.timeout(2 * leaseMs) }, ofJob);
+}
+
+/** The rest of `breakJobLocks`, waiting for another breaker as `breakDead` does. */
+async function breakJobLocksWaiting(
+  taker: Taker,
+  ofJob: (seen: Seen) => seen is Exclude<Seen, "gone">,
+): Promise<void> {
   try {
     const breakPath = join(taker.dir, ".lock.break");
     const held = await inspect(breakPath, taker);

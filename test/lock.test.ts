@@ -13,6 +13,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import fs, { existsSync, writeFileSync } from "node:fs";
 import fsp from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
@@ -406,6 +407,44 @@ test("4.6 breakJobLocks waits while another breaker's .lock.break is alive, then
     (await readdir(s.paths.dir)).filter((name) => name.startsWith(".lock")),
     [],
   );
+});
+
+// specs/web-fetch.md#reformat-task, specs/web-fetch.md#entry-lock: the onEnd handler breaks its job's
+// `.lock.break` and `.lock` before it returns, so a job queued behind it finds neither.
+test("4.6 breakJobLocks breaks the job's .lock.break and .lock before it returns its promise", async (t) => {
+  const s = await stored(t);
+  const record = (token: string): string =>
+    JSON.stringify({ pid: 1, thread: 1, job: "job-1", token, takenAt: new Date().toISOString() });
+  await writeFile(`${s.lock}.break`, record("b"));
+  await writeFile(s.lock, record("l"));
+  const breaking = breakJobLocks(s.paths.dir, "job-1", {
+    limits: { lockRefresh: 50, lockLease: 300 },
+  });
+  assert.equal(existsSync(`${s.lock}.break`), false);
+  assert.equal(existsSync(s.lock), false);
+  await breaking;
+});
+
+// specs/web-fetch.md#entry-lock: holding `.lock.break`, the onEnd handler removes `.lock` only when it
+// still holds the job's record byte for byte.
+test("4.6 breakJobLocks leaves a .lock that another taker created while it was breaking", async (t) => {
+  const s = await stored(t);
+  const record = { pid: 1, thread: 1, job: "job-1", token: "t", takenAt: new Date().toISOString() };
+  await writeFile(s.lock, JSON.stringify(record));
+  const realOpenSync = fs.openSync;
+  mock.method(fs, "openSync", (path: string, flags: string) => {
+    // As the handler takes `.lock.break`, another taker breaks the job's `.lock` and takes it.
+    if (path === `${s.lock}.break` && flags === "wx") writeFileSync(s.lock, foreign(777));
+    return realOpenSync(path, flags);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  await breakJobLocks(s.paths.dir, "job-1", { limits: { lockRefresh: 50, lockLease: 300 } });
+  assert.equal(JSON.parse(await readFile(s.lock, "utf8")).pid, 777);
+  assert.equal(existsSync(`${s.lock}.break`), false);
 });
 
 // specs/web-fetch.md#writing: a call's write removes the temporary files a writer left behind.
