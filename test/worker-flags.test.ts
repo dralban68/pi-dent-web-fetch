@@ -1,7 +1,7 @@
 /**
  * Workers start without the host's Node flags (specs/web-fetch.md#extraction-worker): a host
  * launched with `--input-type=module`, which its workers would otherwise inherit, still extracts
- * HTML and a PDF in worker threads.
+ * HTML, fallback text and a PDF in worker threads.
  */
 
 import assert from "node:assert/strict";
@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import { test } from "node:test";
 
 import { extract } from "../lib/extract.ts";
-import type { WorkerExtraction } from "../lib/extract-worker.ts";
+import type { WorkerExtraction, WorkerFallback } from "../lib/extract-worker.ts";
 import type { PdfExtraction } from "../lib/pdf.ts";
 
 const URL_PAGE = "https://example.test/article";
@@ -23,6 +23,7 @@ const ARTICLE = `<!doctype html><html><head><title>Worker page</title></head><bo
 interface Report {
   readonly execArgv: readonly string[];
   readonly html: WorkerExtraction;
+  readonly fallback: WorkerFallback;
   readonly pdf: PdfExtraction & { readonly unavailable?: string };
 }
 
@@ -32,7 +33,7 @@ function href(name: string): string {
 
 /** The host module, read from stdin: the production functions extract the page and a one-page PDF. */
 const SCRIPT = `
-import { extractInWorker } from ${JSON.stringify(href("../lib/extract-worker.ts"))};
+import { extractInWorker, fallbackInWorker } from ${JSON.stringify(href("../lib/extract-worker.ts"))};
 import { extractPdf } from ${JSON.stringify(href("../lib/pdf.ts"))};
 import { buildPdf, textRun } from ${JSON.stringify(href("./helpers/pdf.ts"))};
 
@@ -46,14 +47,26 @@ const html = await extractInWorker(
   },
   { timeoutMs: 20_000 },
 );
+const fallback = await fallbackInWorker(
+  { kind: 'html', body: Buffer.from('<p>Visible</p>'), contentType: 'text/html' },
+  { timeoutMs: 20_000 },
+);
 const pdf = await extractPdf(doc, { timeoutMs: 20_000 });
-process.stdout.write(JSON.stringify({ execArgv: process.execArgv, html, pdf }));
+process.stdout.write(JSON.stringify({ execArgv: process.execArgv, html, fallback, pdf }));
 `;
+
+// Detect forwarding other flags even if the launcher filters out --input-type alone.
+const preload = `import { isMainThread } from 'node:worker_threads';
+if (!isMainThread) throw new Error('Worker inherited the host preload');`;
+const flags = [
+  "--input-type=module",
+  `--import=data:text/javascript,${encodeURIComponent(preload)}`,
+];
 
 /** Runs `script` as the host module of a process launched with `--input-type=module`. */
 function runHost(script: string): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--input-type=module"], {
+    const child = spawn(process.execPath, flags, {
       cwd: new URL("..", import.meta.url),
       stdio: ["pipe", "pipe", "pipe"],
       // The host kills its workers; one it leaves running is stopped with the test.
@@ -74,11 +87,11 @@ function runHost(script: string): Promise<{ code: number | null; stdout: string;
 }
 
 // specs/web-fetch.md#extraction-worker
-test("5.10 a host launched with --input-type=module extracts HTML and a PDF in worker threads", async () => {
+test("5.10 a host launched with --input-type=module extracts HTML, fallback text and a PDF in worker threads", async () => {
   const { code, stdout, stderr } = await runHost(SCRIPT);
   assert.equal(code, 0, `the host exited with ${code}: ${stderr}`);
   const report = JSON.parse(stdout) as Report;
-  assert.deepEqual(report.execArgv, ["--input-type=module"], "the host was launched with the flag");
+  assert.deepEqual(report.execArgv, flags);
 
   assert.ok(report.html.outcome === "done", `the HTML extraction ended ${report.html.outcome}`);
   assert.equal(
@@ -89,6 +102,7 @@ test("5.10 a host launched with --input-type=module extracts HTML and a PDF in w
   assert.deepEqual(report.html.extracted, extract("html", ARTICLE, URL_PAGE));
   assert.equal(report.html.extracted.title, "Worker page");
 
+  assert.deepEqual(report.fallback, { outcome: "done", text: "Visible\n", notices: [] });
   assert.equal(
     report.pdf.unavailable,
     undefined,
