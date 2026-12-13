@@ -6,7 +6,7 @@ import { basename, join } from "node:path";
 
 import { WebFetchError, errorMessage } from "./errors.ts";
 import { relativeUnder, type CacheLocation } from "./location.ts";
-import { createTurns } from "./turns.ts";
+import { EntryLockError, checkEntryLock, withEntryLock } from "./lock.ts";
 
 export const NOTICE_UNREADABLE = "The cache entry was unreadable and has been replaced.";
 
@@ -48,6 +48,8 @@ export interface ReformatMeta {
   readonly model: string;
   readonly sourceSha256: string;
   readonly state: ReformatState;
+  /** The id of the process the task runs in; null when an older version wrote the object. */
+  readonly pid: number | null;
   readonly startedAt: string | null;
   readonly progressAt: string | null;
   readonly updatedAt: string | null;
@@ -129,16 +131,6 @@ export function sha256(text: string): string {
 /** SHA-256 of a stored file's bytes, in the form `fileSha256` holds (specs/web-fetch.md#entry-layout). */
 export function sha256Bytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
-}
-
-const turns = createTurns();
-
-/**
- * Runs `work` in a turn of the entry at `dir` (specs/web-fetch.md#writing): no two turns of one
- * entry overlap within this instance, and a turn taken again inside one is part of it.
- */
-export function withEntryTurn<T>(dir: string, work: () => Promise<T>): Promise<T> {
-  return turns.run(dir, work);
 }
 
 /** `<host>` of specs/web-fetch.md#entry-layout. */
@@ -234,6 +226,7 @@ function isReformat(value: unknown): boolean {
     isNullableString(value.updatedAt) &&
     isNullableString(value.finishedAt) &&
     (value.report === undefined || isNullableString(value.report)) &&
+    (value.pid === undefined || value.pid === null || Number.isInteger(value.pid)) &&
     isNumber(value.pending)
   );
 }
@@ -275,6 +268,7 @@ function normalizeReformat(value: Record<string, unknown>): ReformatMeta {
     model: text("model") ?? "",
     sourceSha256: text("sourceSha256") ?? "",
     state: state === "running" || state === "interrupted" ? state : "done",
+    pid: isNumber(value.pid) ? value.pid : null,
     startedAt: text("startedAt"),
     progressAt: text("progressAt"),
     updatedAt: text("updatedAt"),
@@ -330,10 +324,15 @@ async function readOptional(path: string): Promise<string | undefined> {
 /**
  * The entry, `"absent"` when its directory holds none of its files, or `"unreadable"` when some
  * file is missing or `meta.json` is not valid (specs/web-fetch.md#entry-layout). Every file is
- * checked against the hash `meta.json` states, so a file replaced without it is detected.
+ * checked against the hash `meta.json` states, so a file replaced without it is detected. The read
+ * holds the entry's lock, taking none when the entry directory does not exist; `signal` ends its
+ * wait for the lock (specs/web-fetch.md#entry-lock).
  */
-export async function readEntry(paths: EntryPaths): Promise<Entry | "absent" | "unreadable"> {
-  return withEntryTurn(paths.dir, () => readEntryFiles(paths));
+export async function readEntry(
+  paths: EntryPaths,
+  signal?: AbortSignal,
+): Promise<Entry | "absent" | "unreadable"> {
+  return withEntryLock(paths.dir, () => readEntryFiles(paths), { signal, read: true });
 }
 
 async function readEntryFiles(paths: EntryPaths): Promise<Entry | "absent" | "unreadable"> {
@@ -448,7 +447,7 @@ export class CacheWriteError extends WebFetchError {
  * Writes an entry's files (specs/web-fetch.md#writing): the stored file, `extracted.md` only when
  * the extraction differs from `content.md`, `content.md` and last `meta.json` with their hashes;
  * then removes an `extracted.md` that would equal `content.md` and every stored file `meta.json`
- * does not name. Stops between renames when `signal` fires.
+ * does not name. Stops between renames when `signal` fires, which also ends the wait for the lock.
  */
 export async function writeEntryFiles(
   location: CacheLocation,
@@ -457,35 +456,82 @@ export async function writeEntryFiles(
   signal?: AbortSignal,
 ): Promise<WriteOutcome> {
   const notices: string[] = [];
-  // One turn covers the renames and what the write removes after them, so no other turn of the entry
-  // can rename a stored file into the path this write is about to clear (specs/web-fetch.md#writing).
-  return withEntryTurn(paths.dir, async () => {
-    const { write, dropChunks } =
-      entry.fromFetch === true
-        ? await mergeLatest(paths, entry)
-        : { write: entry, dropChunks: false };
-    const next = await hashEntry(paths, write);
-    const separate = write.extracted !== write.content;
-    const files: (readonly [path: string, content: string | Buffer])[] = [
-      ...(write.file === undefined ? [] : [write.file]),
-      ...(separate ? [[paths.extracted, write.extracted] as const] : []),
-      [paths.content, write.content],
-      [paths.meta, serializeMeta(next)],
-    ];
-    const keep = new Set<string>(next.fileName == null ? [] : [next.fileName]);
-    if (write.file !== undefined) keep.add(basename(write.file[0]));
-    await writeEntry(location, paths, files, signal);
-    if (!separate) await removeDuplicate(paths.extracted, notices);
-    await removeStrayFiles(paths.dir, keep, notices);
-    if (dropChunks) {
+  // specs/web-fetch.md#entry-lock: a write creates the entry directory before it takes the lock.
+  await createDirectories(location, paths);
+  // One hold covers the renames and what the write removes after them, so no other holder of the
+  // entry can rename a stored file into the path this write is about to clear (specs/web-fetch.md#writing).
+  return withEntryLock(
+    paths.dir,
+    async () => {
+      // specs/web-fetch.md#writing: a call's write first removes the temporary files a writer ended
+      // mid-write left behind.
+      if (entry.fromFetch === true) await removeTemporary(paths, notices);
+      return writeLocked(paths, entry, notices, signal);
+    },
+    { signal },
+  );
+}
+
+/** The write of `writeEntryFiles`, holding the entry's lock. */
+async function writeLocked(
+  paths: EntryPaths,
+  entry: EntryWrite,
+  notices: string[],
+  signal: AbortSignal | undefined,
+): Promise<WriteOutcome> {
+  const { write, dropChunks } =
+    entry.fromFetch === true
+      ? await mergeLatest(paths, entry)
+      : { write: entry, dropChunks: false };
+  const next = await hashEntry(paths, write);
+  const separate = write.extracted !== write.content;
+  const files: (readonly [path: string, content: string | Buffer])[] = [
+    ...(write.file === undefined ? [] : [write.file]),
+    ...(separate ? [[paths.extracted, write.extracted] as const] : []),
+    [paths.content, write.content],
+    [paths.meta, serializeMeta(next)],
+  ];
+  const keep = new Set<string>(next.fileName == null ? [] : [next.fileName]);
+  if (write.file !== undefined) keep.add(basename(write.file[0]));
+  await renameFiles(paths.dir, files, signal);
+  if (!separate) await removeDuplicate(paths.dir, paths.extracted, notices);
+  await removeStrayFiles(paths.dir, keep, notices);
+  if (dropChunks) {
+    await checkEntryLock(paths.dir);
+    try {
+      await rm(paths.chunks, { recursive: true, force: true });
+    } catch (error) {
+      notices.push(removeNotice(paths.chunks, error));
+    }
+  }
+  return { meta: next, content: write.content, notices };
+}
+
+/**
+ * Removes every file of the entry directory and of its `reformat` directory whose name starts with
+ * `.` and ends in `.tmp`, reporting each removal that fails (specs/web-fetch.md#writing).
+ */
+async function removeTemporary(paths: EntryPaths, notices: string[]): Promise<void> {
+  for (const dir of [paths.dir, paths.chunks]) {
+    let names: string[];
+    try {
+      names = await readdir(dir);
+    } catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") continue;
+      notices.push(removeNotice(dir, error));
+      continue;
+    }
+    for (const name of names) {
+      if (!name.startsWith(".") || !name.endsWith(".tmp")) continue;
+      const path = join(dir, name);
+      await checkEntryLock(paths.dir);
       try {
-        await rm(paths.chunks, { recursive: true, force: true });
+        await rm(path, { force: true });
       } catch (error) {
-        notices.push(removeNotice(paths.chunks, error));
+        notices.push(removeNotice(path, error));
       }
     }
-    return { meta: next, content: write.content, notices };
-  });
+  }
 }
 
 /**
@@ -547,7 +593,10 @@ export async function readChunkFile(
   }
 }
 
-/** Writes chunk file `<n>` through a temporary file and a rename (specs/web-fetch.md#writing). */
+/**
+ * Writes chunk file `<n>` through a temporary file and a rename (specs/web-fetch.md#writing), in a
+ * hold of the entry's lock that the caller took.
+ */
 export async function writeChunkFile(
   paths: EntryPaths,
   index: number,
@@ -557,9 +606,11 @@ export async function writeChunkFile(
   try {
     await mkdir(paths.chunks, { recursive: true });
     await writeFile(temp, `${JSON.stringify(file)}\n`);
+    await checkEntryLock(paths.dir);
     await rename(temp, chunkFilePath(paths, index));
   } catch (error) {
     await rm(temp, { force: true });
+    if (error instanceof EntryLockError) throw error;
     throw new CacheWriteError(paths.dir, errorMessage(error), { renamed: false, cut: false });
   }
 }
@@ -595,7 +646,8 @@ async function hashEntry(paths: EntryPaths, entry: EntryWrite): Promise<Meta> {
  * Removes an `extracted.md` that would equal `content.md` (specs/web-fetch.md#writing). The write's
  * `meta.json` is already renamed, so a failed removal is a notice, not a failed write.
  */
-async function removeDuplicate(extracted: string, notices: string[]): Promise<void> {
+async function removeDuplicate(dir: string, extracted: string, notices: string[]): Promise<void> {
+  await checkEntryLock(dir);
   try {
     await rm(extracted, { force: true });
   } catch (error) {
@@ -631,6 +683,7 @@ async function removeStrayFiles(
       continue;
     }
     if (!file) continue;
+    await checkEntryLock(dir);
     try {
       await rm(path, { force: true });
     } catch (error) {
@@ -669,27 +722,23 @@ export async function ensureCacheDirectory(location: CacheLocation): Promise<voi
   }
 }
 
-/**
- * Writes the given files of an entry in order, each through a temporary file and a rename,
- * skipping a file whose content is unchanged, in one turn of the entry (specs/web-fetch.md#writing).
- * A `Buffer` is written as bytes, a string as UTF-8 text. `meta.json` is the caller's last file.
- */
-export async function writeEntry(
-  location: CacheLocation,
-  paths: EntryPaths,
-  files: readonly (readonly [path: string, content: string | Buffer])[],
-  signal?: AbortSignal,
-): Promise<void> {
+/** Creates the cache directory and the entry directory, before a write takes the lock. */
+async function createDirectories(location: CacheLocation, paths: EntryPaths): Promise<void> {
   try {
     await ensureCacheDirectory(location);
     await mkdir(paths.dir, { recursive: true });
   } catch (error) {
     throw new CacheWriteError(paths.dir, errorMessage(error), { renamed: false, cut: false });
   }
-  await withEntryTurn(paths.dir, () => renameFiles(paths.dir, files, signal));
 }
 
-/** Renames each file that changed onto its final name, or stops before the next rename when cut. */
+/**
+ * Writes the given files of an entry in order, each through a temporary file and a rename,
+ * skipping a file whose content is unchanged (specs/web-fetch.md#writing), in a hold of the entry's
+ * lock, checked before each rename (specs/web-fetch.md#entry-lock). A `Buffer` is written as
+ * bytes, a string as UTF-8 text. `meta.json` is the caller's last file. Stops before the next
+ * rename when cut or when the hold is lost.
+ */
 async function renameFiles(
   dir: string,
   files: readonly (readonly [path: string, content: string | Buffer])[],
@@ -712,12 +761,14 @@ async function renameFiles(
       temporary.push(temp);
       await writeFile(temp, content);
       if (aborting()) throw cut();
+      await checkEntryLock(dir);
       await rename(temp, path);
       renamed = true;
     }
   } catch (error) {
+    // The write's own temporary files, unique to it, are removed even when the hold is lost.
     await Promise.all(temporary.map((temp) => rm(temp, { force: true })));
-    if (error instanceof CacheWriteError) throw error;
+    if (error instanceof CacheWriteError || error instanceof EntryLockError) throw error;
     throw new CacheWriteError(dir, errorMessage(error), { renamed, cut: false });
   }
 }

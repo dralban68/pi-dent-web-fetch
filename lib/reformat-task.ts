@@ -1,7 +1,7 @@
 /**
  * The reformat stage and task (specs/web-fetch.md#reformat-model, specs/web-fetch.md#reuse,
  * specs/web-fetch.md#chunks, specs/web-fetch.md#reformat-task, specs/web-fetch.md#reformat-progress):
- * the checks, the choice between reuse, another process and a task in one turn of the entry, and the
+ * the checks, the choice between reuse, another process and a task in one hold of the entry's lock, and the
  * task that reformats the chunks, saving each, as a pi-dent extension task or standalone.
  */
 
@@ -9,11 +9,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { resolve } from "node:path";
 
 import {
+  CacheWriteError,
   KEPT_REASONS,
   readChunkFile,
   readEntry,
   sha256,
-  withEntryTurn,
   writeChunkFile,
   writeEntryFiles,
   type ChunkFileResult,
@@ -35,6 +35,13 @@ import {
   type TaskSettlement,
 } from "./extension-task.ts";
 import type { CacheLocation } from "./location.ts";
+import {
+  EntryLockError,
+  withEntryLock,
+  withHolds,
+  type LockIdentity,
+  type LockLimits,
+} from "./lock.ts";
 import { resolveModelString } from "./model.ts";
 import {
   chunkBudget,
@@ -48,8 +55,8 @@ import {
 } from "./reformat.ts";
 import { stepTimer } from "./timer.ts";
 
-/** The durations of specs/web-fetch.md#test-seam this module uses, in ms. */
-export interface TaskLimits {
+/** The durations of specs/web-fetch.md#test-seam this module and the entry lock use, in ms. */
+export interface TaskLimits extends LockLimits {
   readonly chunk?: number;
   readonly heartbeat?: number;
   readonly budget?: number;
@@ -72,7 +79,7 @@ const SESSION_ENDED = "the session ended";
 
 /**
  * Runs work in the async context of this module's load: a task started inside a call holds none of
- * its turns and is not bounded by its settlement (specs/web-fetch.md#writing).
+ * its holds of the entry's lock and is not bounded by its settlement (specs/web-fetch.md#entry-lock).
  */
 const detached = AsyncLocalStorage.snapshot();
 
@@ -260,13 +267,19 @@ async function untilJobGone(bus: EventBus, key: string, signal: AbortSignal): Pr
   }
 }
 
-/** Whether a `running` state is orphaned (specs/web-fetch.md#reuse), `live` telling whether a job or task of the entry lives. */
+/**
+ * Whether a `running` state is orphaned (specs/web-fetch.md#reuse), `live` telling whether a job or
+ * task of the entry lives and `pid` being this process's id: a state of this process's id with no
+ * task running for it is orphaned at once.
+ */
 export function isOrphaned(
   reformat: ReformatMeta | null,
   orphanMs: number,
   live: boolean,
+  pid: number,
 ): boolean {
   if (reformat === null || reformat.state !== "running" || live) return false;
+  if (reformat.pid === pid) return true;
   const updated = reformat.updatedAt === null ? Number.NaN : Date.parse(reformat.updatedAt);
   return !(Date.now() - updated <= orphanMs);
 }
@@ -325,6 +338,8 @@ export interface StageInput {
   readonly registry: Registry;
   readonly budgetMs: number;
   readonly limits: TaskLimits;
+  /** The taker's identity of the entry lock, whose `pid` the task records (specs/web-fetch.md#test-seam). */
+  readonly identity: LockIdentity;
   readonly events: EventBus | undefined;
   readonly toolCallId: string | undefined;
   /** Sends a warning to the call's UI, when it has one. */
@@ -340,7 +355,7 @@ export interface StageOutcome {
   readonly task: TaskDetails | null;
 }
 
-/** The `reformat` stage (specs/web-fetch.md#reformat-model, specs/web-fetch.md#reuse): the checks, then one turn of the entry. */
+/** The `reformat` stage (specs/web-fetch.md#reformat-model, specs/web-fetch.md#reuse): the checks, then the decision hold of the entry's lock. */
 export async function reformatStage(input: StageInput): Promise<StageOutcome> {
   const skip = (reason: string): StageOutcome => ({
     entry: input.entry,
@@ -375,7 +390,11 @@ export async function reformatStage(input: StageInput): Promise<StageOutcome> {
   if (input.entry.extracted.trim() === "") return skip("the page has no text");
   const piDent = probe(input.events);
   const stopped = await stopPrevious(input, modelString, piDent ? input.events : undefined);
-  return withEntryTurn(input.paths.dir, () => decide(input, modelString, model, piDent, stopped));
+  // specs/web-fetch.md#entry-lock: the decision hold lasts until `register` or a standalone task's
+  // `run` has returned; its wait ends at the stage's bound.
+  return withEntryLock(input.paths.dir, () => decide(input, modelString, model, piDent, stopped), {
+    signal: input.signal,
+  });
 }
 
 /** Whether the call reuses the entry (specs/web-fetch.md#reuse, case 1). */
@@ -392,8 +411,8 @@ function reuses(reformat: ReformatMeta | null, modelString: string, sourceSha256
 /**
  * Stops a task of this process whose extraction the entry no longer has (specs/web-fetch.md#reuse, case
  * 3), and waits for it to settle, its job leaving pi-dent's job table with it: a `register` then
- * starts a new job instead of joining the doomed one. Outside the entry's turn, so the task's last
- * write is not held by the turn this call takes next.
+ * starts a new job instead of joining the doomed one. Outside the decision hold, so the task's last
+ * write does not wait for the hold this call takes next.
  */
 async function stopPrevious(
   input: StageInput,
@@ -403,7 +422,7 @@ async function stopPrevious(
   const key = entryKey(input.paths);
   const record = recordedTask(key, bus);
   if (record === undefined) return false;
-  const read = await readEntry(input.paths);
+  const read = await readEntry(input.paths, input.signal);
   const entry = typeof read === "string" ? input.entry : read;
   if (
     record.sourceSha256 === entry.meta.extractedSha256 ||
@@ -419,7 +438,7 @@ async function stopPrevious(
   return true;
 }
 
-/** The three cases of specs/web-fetch.md#reuse, in the stage's turn of the entry. */
+/** The cases of specs/web-fetch.md#reuse, in the stage's decision hold of the entry's lock. */
 async function decide(
   input: StageInput,
   modelString: string,
@@ -440,7 +459,7 @@ async function decide(
   const orphanMs = input.limits.orphan ?? TASK_LIMITS.orphan;
   if (reformat?.state === "running") {
     const isLive = live();
-    if (!isLive && !isOrphaned(reformat, orphanMs, false)) {
+    if (!isLive && !isOrphaned(reformat, orphanMs, false, input.identity.pid)) {
       return {
         entry,
         notices: [`Reformat by ${reformat.model} is running in another process; not started.`],
@@ -451,7 +470,7 @@ async function decide(
   // The stage passed its deadline: the call reports the timeout and starts nothing.
   if (input.signal.aborted) return { entry, notices: [], task: null };
   // specs/web-fetch.md#reuse case 3: a task of this process whose extraction this entry no longer has
-  // (a refetch replaced it) is stopped first, and never joined. The stop landed before this turn; a
+  // (a refetch replaced it) is stopped first, and never joined. The stop landed before this hold; a
   // record that changed since is stopped here too, and not joined either.
   const previous =
     local !== undefined && local.sourceSha256 !== entry.meta.extractedSha256 ? local : undefined;
@@ -467,6 +486,7 @@ async function decide(
     model,
     budgetMs: input.budgetMs,
     limits: input.limits,
+    identity: input.identity,
     sourceSha256: entry.meta.extractedSha256,
     instance: input.instance,
   };
@@ -548,6 +568,8 @@ interface TaskSpec {
   readonly model: TaskModel;
   readonly budgetMs: number;
   readonly limits: TaskLimits;
+  /** The taker's identity of the task's holds; its `pid` is the task's (specs/web-fetch.md#reformat-task). */
+  readonly identity: LockIdentity;
   readonly sourceSha256: string;
   readonly instance: ReformatInstance;
 }
@@ -585,12 +607,26 @@ function failureReason(error: unknown): string {
   return errorMessage(error).replace(/^WebFetch: /, "");
 }
 
-/** Runs one task to its settlement; the process record of the entry ends with it. */
+/**
+ * Runs one task to its settlement; the process record of the entry ends with it, and every hold of
+ * the entry's lock the task took ends at the latest then (specs/web-fetch.md#entry-lock).
+ */
 async function runTask(spec: TaskSpec, runtime: TaskRuntime): Promise<TaskOutcome> {
   spec.record.started = true;
+  const ended = new AbortController();
+  const lockLines: string[] = [];
   try {
-    return await new ReformatTask(spec, runtime).run();
+    return await withHolds(
+      {
+        settled: ended.signal,
+        identity: spec.identity,
+        limits: spec.limits,
+        notice: (line) => lockLines.push(line),
+      },
+      () => new ReformatTask(spec, runtime, lockLines).run(),
+    );
   } finally {
+    ended.abort();
     const key = entryKey(spec.paths);
     if (runningTasks.get(key) === spec.record) runningTasks.delete(key);
     spec.record.end();
@@ -613,11 +649,27 @@ class ReformatTask {
   private writes: Promise<void> = Promise.resolve();
   private reason: StopReason | undefined;
   private finished: () => void = () => {};
+  /** The lines of the `.lock` removals that failed (specs/web-fetch.md#reformat-progress). */
+  private readonly lockLines: readonly string[];
 
-  constructor(spec: TaskSpec, runtime: TaskRuntime) {
+  constructor(spec: TaskSpec, runtime: TaskRuntime, lockLines: readonly string[]) {
     this.spec = spec;
     this.runtime = runtime;
     this.order = spec.instance.nextOrder();
+    this.lockLines = lockLines;
+  }
+
+  /**
+   * Runs `work` in a hold of the entry's lock (specs/web-fetch.md#entry-lock), whose wait ends when
+   * `signal` fires. A failed or lost hold fails as a write with its reason.
+   */
+  private async hold<T>(work: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+    try {
+      return await withEntryLock(this.spec.paths.dir, work, { signal });
+    } catch (error) {
+      if (!(error instanceof EntryLockError)) throw error;
+      throw new CacheWriteError(error.dir, error.reason, { renamed: false, cut: false });
+    }
   }
 
   private get canonical(): string {
@@ -684,7 +736,8 @@ class ReformatTask {
   /** The start: the entry read, its chunks split, their files read, and the first write. */
   private async begin(): Promise<void> {
     const { paths, sourceSha256 } = this.spec;
-    await withEntryTurn(paths.dir, async () => {
+    // The start check and the first write are one hold; its wait ends when the task ends.
+    await this.hold(async () => {
       const entry = await readEntry(paths);
       if (typeof entry === "string" || entry.meta.extractedSha256 !== sourceSha256) {
         throw new EntryReplaced();
@@ -694,7 +747,7 @@ class ReformatTask {
       this.texts = Array.from({ length: this.chunks.length });
       this.parts = await Promise.all(this.chunks.map((chunk, index) => this.initial(chunk, index)));
       await this.write(entry, "running");
-    });
+    }, this.stop.signal);
     this.report();
     if (!this.parts.includes("pending")) {
       this.enqueue(() => this.assemble());
@@ -749,7 +802,7 @@ class ReformatTask {
   /** Step 1 of specs/web-fetch.md#reformat-task: the chunk file, then `meta.json`, then progress. */
   private async settleChunk(index: number, outcome: Outcome): Promise<void> {
     const result: PartResult = "text" in outcome ? "reformatted" : outcome.reason;
-    await withEntryTurn(this.spec.paths.dir, async () => {
+    await this.hold(async () => {
       const entry = await this.readOwn();
       if (result !== "timed out" && result !== "model error" && result !== "too long") {
         const fileResult: ChunkFileResult = result;
@@ -765,14 +818,14 @@ class ReformatTask {
       if ("text" in outcome) this.texts[index] = outcome.text;
       this.progressAt = new Date().toISOString();
       await this.write(entry, "running");
-    });
+    }, this.stop.signal);
     this.report(`chunk ${index + 1} of ${this.chunks.length}: ${result}`);
     if (!this.parts.includes("pending")) this.enqueue(() => this.assemble());
   }
 
   /** Step 3: `extracted.md`, `content.md` and `meta.json` with `done`. */
   private async assemble(): Promise<void> {
-    await withEntryTurn(this.spec.paths.dir, async () => {
+    await this.hold(async () => {
       const entry = await this.readOwn();
       const texts = this.chunks.map((chunk, index) => this.texts[index] ?? chunk.text);
       const joined = texts.join("\n\n");
@@ -791,7 +844,7 @@ class ReformatTask {
           reformat: { ...meta, report },
         },
       });
-    });
+    }, this.stop.signal);
     this.end({ kind: "complete" });
   }
 
@@ -811,12 +864,19 @@ class ReformatTask {
     return entry;
   }
 
-  /** A `meta.json` write of `running` or `interrupted`, from the latest entry, which must be this task's. */
+  /**
+   * A `meta.json` write of `running` or `interrupted`, from the latest entry, which must be this
+   * task's. The heartbeat's wait for the lock ends when the task ends; the last write's, `interrupted`,
+   * has no bound here: its `stop` bound comes with the job module (specs/web-fetch.md#reformat-task).
+   */
   private async writeMeta(state: "running" | "interrupted", report?: string): Promise<void> {
-    await withEntryTurn(this.spec.paths.dir, async () => {
-      const entry = await this.readOwn();
-      await this.write(entry, state, report);
-    });
+    await this.hold(
+      async () => {
+        const entry = await this.readOwn();
+        await this.write(entry, state, report);
+      },
+      state === "running" ? this.stop.signal : undefined,
+    );
   }
 
   private async write(
@@ -850,6 +910,7 @@ class ReformatTask {
       model: this.spec.modelString,
       sourceSha256: this.spec.sourceSha256,
       state,
+      pid: this.spec.identity.pid,
       startedAt: this.startedAt,
       progressAt: this.progressAt,
       updatedAt: new Date().toISOString(),
@@ -883,12 +944,12 @@ class ReformatTask {
     progress(line === undefined ? { counts } : { line, counts });
   }
 
-  /** The result text: the first line, then the line of unreadable chunk files. */
+  /** The result text: the first line, the line of unreadable chunk files, `extra`, then the lock lines. */
   private text(first: string, extra: readonly string[] = []): string {
     const lines = [first];
     if (this.unreadable > 0)
       lines.push(`Unreadable reformat chunk files ignored: ${this.unreadable}.`);
-    return [...lines, ...extra].join("\n");
+    return [...lines, ...extra, ...this.lockLines].join("\n");
   }
 
   private stand(): string {
@@ -934,12 +995,13 @@ class ReformatTask {
     if (this.chunks.length === 0 && this.parts.length === 0 && reason.kind === "failed") {
       return { settlement: { status, result: report }, lastWriteFailed: false };
     }
+    // The result text is built again after the last write, so a `.lock` it could not remove has its line.
     try {
       await this.writeMeta("interrupted", report);
-      return { settlement: { status, result: report }, lastWriteFailed: false };
+      return { settlement: { status, result: this.text(first) }, lastWriteFailed: false };
     } catch (error) {
       if (error instanceof EntryReplaced) {
-        return { settlement: { status, result: report }, lastWriteFailed: false };
+        return { settlement: { status, result: this.text(first) }, lastWriteFailed: false };
       }
       const line = `Cannot record the interrupted state in ${this.spec.paths.meta}: ${failureReason(error)}.`;
       return { settlement: { status, result: this.text(first, [line]) }, lastWriteFailed: true };

@@ -11,13 +11,12 @@ import {
   readEntry,
   sha256,
   sha256Bytes,
-  withEntryTurn,
   writeEntryFiles,
   type EntryPaths,
   type Meta,
 } from "../lib/cache.ts";
 import type { CacheLocation } from "../lib/location.ts";
-import { boundTurns, type Turns } from "../lib/turns.ts";
+import { withEntryLock, withHolds } from "../lib/lock.ts";
 import { call, html, resultText, startServer, tempDir, text } from "./helpers.ts";
 
 const PAGE = `<article><h1>Cached</h1><p>${"Text worth caching for later reading. ".repeat(10)}</p></article>`;
@@ -443,55 +442,40 @@ test("4.3 a write that fails after renaming a file leaves an entry that no longe
   assert.deepEqual((await readdir(paths.dir)).toSorted(), ["content.md", "meta.json"]);
 });
 
-test("4.3 no two turns of one entry overlap", async (t) => {
+// specs/web-fetch.md#entry-lock: holds of one entry are granted one at a time.
+test("4.6 no two holds of one entry overlap", async (t) => {
   const cwd = await tempDir(t);
-  const { paths } = store(cwd);
+  const { location, paths } = store(cwd);
+  await writeEntryFiles(location, paths, {
+    extracted: "first\n",
+    content: "first\n",
+    meta: fixture(),
+  });
   const order: string[] = [];
   let release: () => void = () => {};
-  const first = withEntryTurn(paths.dir, async () => {
+  let started: () => void = () => {};
+  const firstStarted = new Promise<void>((settle) => {
+    started = settle;
+  });
+  const first = withEntryLock(paths.dir, async () => {
     order.push("first start");
+    started();
     await new Promise<void>((settle) => {
       release = settle;
     });
     order.push("first end");
   });
-  const second = withEntryTurn(paths.dir, async () => {
+  await firstStarted;
+  const second = withEntryLock(paths.dir, async () => {
     order.push("second");
   });
-  await new Promise((settle) => setImmediate(settle));
-  assert.deepEqual(order, ["first start"], "the second turn waits");
   release();
   await Promise.all([first, second]);
   assert.deepEqual(order, ["first start", "first end", "second"]);
 });
 
-// specs/web-fetch.md#writing: turns are per process, shared by every extension instance.
-test("4.3 a second copy of the turns module takes turns on the same entry", async (t) => {
-  const cwd = await tempDir(t);
-  const { paths } = store(cwd);
-  const copy: { readonly createTurns: () => Turns } = await import(
-    new URL("../lib/turns.ts?instance=second", import.meta.url).href
-  );
-  const order: string[] = [];
-  let release: () => void = () => {};
-  const first = withEntryTurn(paths.dir, async () => {
-    order.push("first start");
-    await new Promise<void>((settle) => {
-      release = settle;
-    });
-    order.push("first end");
-  });
-  const second = copy.createTurns().run(paths.dir, async () => {
-    order.push("second");
-  });
-  await new Promise((settle) => setImmediate(settle));
-  assert.deepEqual(order, ["first start"], "the other copy's turn waits");
-  release();
-  await Promise.all([first, second]);
-  assert.deepEqual(order, ["first start", "first end", "second"]);
-});
-
-test("4.3 a read and a write of one entry wait for the turn the other holds", async (t) => {
+// specs/web-fetch.md#writing: every read and write of an entry holds its lock.
+test("4.3 a read and a write of one entry wait for the hold another holds", async (t) => {
   const cwd = await tempDir(t);
   const { location, paths } = store(cwd);
   await writeEntryFiles(location, paths, {
@@ -500,13 +484,19 @@ test("4.3 a read and a write of one entry wait for the turn the other holds", as
     meta: fixture(),
   });
   let release: () => void = () => {};
-  const holding = withEntryTurn(
+  let held: () => void = () => {};
+  const taken = new Promise<void>((settle) => {
+    held = settle;
+  });
+  const holding = withEntryLock(
     paths.dir,
     () =>
       new Promise<void>((settle) => {
         release = settle;
+        held();
       }),
   );
+  await taken;
   let readDone = false;
   let writeDone = false;
   const read = readEntry(paths).then((entry) => {
@@ -550,9 +540,15 @@ test("4.3 a stored file that cannot be removed is a notice of the write", async 
   };
   await writeEntryFiles(location, paths, entry);
   await writeFile(join(paths.dir, "file.old"), PNG);
-  await chmod(paths.dir, 0o555);
-  const outcome = await writeEntryFiles(location, paths, entry);
-  await chmod(paths.dir, 0o755);
+  // The lock is taken before the folder becomes read-only, so the write's hold is part of it.
+  const outcome = await withEntryLock(paths.dir, async () => {
+    await chmod(paths.dir, 0o555);
+    try {
+      return await writeEntryFiles(location, paths, entry);
+    } finally {
+      await chmod(paths.dir, 0o755);
+    }
+  });
   assert.equal(outcome.notices.length, 1);
   assert.match(outcome.notices[0] ?? "", /^Cannot remove .*file\.old: .+\.$/);
   assert.ok((await readFile(join(paths.dir, "file.old"))).equals(PNG), "still there");
@@ -603,21 +599,24 @@ test("4.3 an entry whose stored file cannot be read fails the write as a cache w
     meta: fixture({ fileName: "file.png", fileBytes: PNG.length, bytes: PNG.length }),
     file: [join(paths.dir, "file.png"), PNG],
   });
-  await chmod(paths.dir, 0o000);
-  try {
-    const failure = await attempt(
-      writeEntryFiles(location, paths, {
-        extracted: "second\n",
-        content: "second\n",
-        meta: fixture({ fileName: "file.png", fileBytes: PNG.length, bytes: PNG.length }),
-      }),
-    );
-    assert.ok(failure instanceof CacheWriteError);
-    assert.equal(failure.renamed, false);
-    assert.equal(failure.intact, true);
-  } finally {
-    await chmod(paths.dir, 0o755);
-  }
+  // The lock is taken before the folder becomes unreadable, so the write's hold is part of it.
+  const failure = await withEntryLock(paths.dir, async () => {
+    await chmod(paths.dir, 0o000);
+    try {
+      return await attempt(
+        writeEntryFiles(location, paths, {
+          extracted: "second\n",
+          content: "second\n",
+          meta: fixture({ fileName: "file.png", fileBytes: PNG.length, bytes: PNG.length }),
+        }),
+      );
+    } finally {
+      await chmod(paths.dir, 0o755);
+    }
+  });
+  assert.ok(failure instanceof CacheWriteError);
+  assert.equal(failure.renamed, false);
+  assert.equal(failure.intact, true);
 });
 
 // specs/web-fetch.md#writing: a duplicate extracted.md that cannot be removed is a notice; the entry stays.
@@ -666,18 +665,31 @@ test("4.3 a stray stored file that cannot be inspected is a removal notice and s
   assert.ok((await readdir(paths.dir)).includes("file.loop"), "still there");
 });
 
-// specs/web-fetch.md#writing: a turn ends at the latest when the call that holds it settles.
-test("4.3 a turn that outlives its call does not block a later read of the entry", async (t) => {
+// specs/web-fetch.md#entry-lock: a call's holds end at the latest when the call settles.
+test("4.6 a hold that outlives its call does not block a later read of the entry", async (t) => {
   const cwd = await tempDir(t);
-  const { paths } = store(cwd);
+  const { location, paths } = store(cwd);
+  await writeEntryFiles(location, paths, {
+    extracted: "first\n",
+    content: "first\n",
+    meta: fixture(),
+  });
   const settled = new AbortController();
-  // The held turn never ends by its own work: only its call settling releases it.
-  void boundTurns(settled.signal, () =>
-    withEntryTurn(paths.dir, () => new Promise<void>(() => {})),
+  let held: () => void = () => {};
+  const holding = new Promise<void>((settle) => {
+    held = settle;
+  });
+  // The hold never ends by its own work: only its call settling ends it.
+  void withHolds({ settled: settled.signal }, () =>
+    withEntryLock(paths.dir, () => {
+      held();
+      return new Promise<void>(() => {});
+    }),
   );
-  const read = readEntry(paths).then(() => "read");
-  const blocked = new Promise<string>((done) => setTimeout(() => done("blocked"), 100));
-  assert.equal(await Promise.race([read, blocked]), "blocked", "the held turn blocks the read");
+  await holding;
+  const read = readEntry(paths);
   settled.abort();
-  assert.equal(await read, "read");
+  const entry = await read;
+  assert.ok(entry !== "absent" && entry !== "unreadable");
+  assert.equal(entry.content, "first\n");
 });

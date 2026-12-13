@@ -6,6 +6,7 @@
 
 import { readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
+import { threadId } from "node:worker_threads";
 
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -74,7 +75,7 @@ import {
 } from "./reformat-task.ts";
 import { canonicalIp } from "./address.ts";
 import { stepTimer } from "./timer.ts";
-import { boundTurns } from "./turns.ts";
+import { withHolds, type LockIdentity } from "./lock.ts";
 import { canonicalUrl, validateUrl } from "./url.ts";
 
 export const PREVIEW_CHARS = 4000;
@@ -189,6 +190,8 @@ export interface WebFetchOptions {
   readonly events?: EventBus;
   /** The entry each kind of worker starts from (specs/web-fetch.md#extraction-worker). */
   readonly workers?: { readonly extract?: WorkerEntry; readonly pdf?: WorkerEntry };
+  /** The process and thread ids of the entry lock's holder records and of `reformat.pid` (specs/web-fetch.md#entry-lock). */
+  readonly identity?: LockIdentity;
 }
 
 export interface CallContext {
@@ -851,15 +854,70 @@ export async function runWebFetch(
     onUpdate: ctx.onUpdate,
     stall: options.stall,
   });
-  // specs/web-fetch.md#writing: a turn this call holds ends at the latest when the call settles.
+  // specs/web-fetch.md#entry-lock: a hold this call takes ends at the latest when the call settles.
   const settled = new AbortController();
+  const lockNotices = new LockNotices(ctx.notify);
   try {
-    return await boundTurns(settled.signal, () =>
-      runCall(params, ctx, config, clock, canonical, { action, maxAgeHours, budgetMs }, options),
+    return await withHolds(
+      {
+        settled: settled.signal,
+        identity: callIdentity(options),
+        limits,
+        notice: (notice) => lockNotices.add(notice),
+      },
+      () =>
+        runCall(
+          params,
+          ctx,
+          config,
+          clock,
+          canonical,
+          { action, maxAgeHours, budgetMs, lockNotices },
+          options,
+        ),
     );
   } finally {
     settled.abort();
     clock.dispose();
+    // A call that failed has no result to carry its lock notices: they go to `notify`.
+    lockNotices.flush();
+  }
+}
+
+/** The taker's identity of the entry lock (specs/web-fetch.md#test-seam). */
+function callIdentity(options: WebFetchOptions): LockIdentity {
+  return options.identity ?? { pid: process.pid, thread: threadId };
+}
+
+/**
+ * The notices of `.lock` removals that failed (specs/web-fetch.md#entry-lock): the call's, until its
+ * result is built; after that, a hold ended by the call's settlement reports through `notify`.
+ */
+class LockNotices {
+  private readonly pending: string[] = [];
+  private closed = false;
+  private readonly notify: ((message: string) => void) | undefined;
+
+  constructor(notify: ((message: string) => void) | undefined) {
+    this.notify = notify;
+  }
+
+  add(notice: string): void {
+    if (this.closed) {
+      if (this.notify === undefined) process.emitWarning(notice);
+      else this.notify(`pi-dent-web-fetch: ${notice}`);
+    } else this.pending.push(notice);
+  }
+
+  /** The notices so far; later ones go to `notify`. */
+  close(): readonly string[] {
+    this.closed = true;
+    return this.pending.splice(0);
+  }
+
+  /** Sends the notices no result took to `notify`. */
+  flush(): void {
+    for (const notice of this.close()) this.add(notice);
   }
 }
 
@@ -869,12 +927,17 @@ async function runCall(
   config: WebConfig | (() => WebConfig),
   clock: CallClock,
   canonical: string,
-  call: { action: "fetch" | "reformat"; maxAgeHours: number; budgetMs: number },
+  call: {
+    action: "fetch" | "reformat";
+    maxAgeHours: number;
+    budgetMs: number;
+    lockNotices: LockNotices;
+  },
   options: WebFetchOptions,
 ): Promise<AgentToolResult<WebFetchDetails>> {
   const { maxAgeHours } = call;
   const notices: string[] = [];
-  const cached = await clock.run("cache", { deadline: true, idle: true }, async () => {
+  const cached = await clock.run("cache", { deadline: true, idle: true }, async (signal) => {
     const webConfig = typeof config === "function" ? config() : config;
     const location = chooseLocation({
       cwd: ctx.cwd,
@@ -887,7 +950,7 @@ async function runCall(
     });
     for (const warning of location.warnings) ctx.warn?.(warning);
     const paths = entryPaths(ctx.cwd, location.dir, canonical);
-    return { webConfig, location, paths, read: await readEntry(paths) };
+    return { webConfig, location, paths, read: await readEntry(paths, signal) };
   });
   const { webConfig, location, paths, read } = cached;
   notices.push(...location.notices);
@@ -942,6 +1005,7 @@ async function runCall(
         registry: ctx.modelRegistry,
         budgetMs: call.budgetMs,
         limits: options.limits ?? {},
+        identity: callIdentity(options),
         events: options.events,
         toolCallId: ctx.toolCallId,
         notify: ctx.notify,
@@ -973,12 +1037,14 @@ async function runCall(
       meta.reformat,
       options.limits?.orphan ?? TASK_LIMITS.orphan,
       runsInProcess(paths),
+      callIdentity(options).pid,
     );
     state = entryState(meta, orphaned);
     if (meta.reformat !== null && (meta.reformat.state === "interrupted" || orphaned)) {
       notices.push('Reformat was interrupted; call WebFetch with action "reformat" to resume it.');
     }
   } else state = taskState(task, paths.displayMeta);
+  notices.push(...call.lockNotices.close());
   const details: WebFetchDetails = {
     status: served.status,
     path: paths.displayContent,

@@ -179,6 +179,8 @@ export interface CallOptions {
   readonly instance?: ReformatInstance;
   /** specs/web-fetch.md#test-seam: the entry each kind of worker starts from. */
   readonly workers?: WebFetchOptions["workers"];
+  /** specs/web-fetch.md#test-seam: the ids of the entry lock's holder records and of `reformat.pid`. */
+  readonly identity?: WebFetchOptions["identity"];
 }
 
 /** Calls the tool's core with the test seam allowing the loopback server. */
@@ -207,6 +209,7 @@ export function call(cwd: string, params: WebFetchParams, options: CallOptions =
       ...(options.stall === undefined ? {} : { stall: options.stall }),
       ...(options.events === undefined ? {} : { events: options.events }),
       ...(options.workers === undefined ? {} : { workers: options.workers }),
+      ...(options.identity === undefined ? {} : { identity: options.identity }),
     },
   );
 }
