@@ -708,8 +708,11 @@ async function fetchAndStore(
       clock.untilReserve(),
     ),
   );
-  // specs/web-fetch.md#extraction-worker: the deadline passes while the fallback runs.
-  if (result.outcome === "stopped") throw clock.failure("extract");
+  // specs/web-fetch.md#extraction-worker: the deadline passes while the fallback runs, or while work
+  // in this thread, which no timer interrupts, runs past it.
+  if (result.outcome === "stopped" || clock.elapsed() >= clock.deadlineMs) {
+    throw clock.failure("extract");
+  }
   notices.push(...result.notices);
   if (result.outcome === "fallback") {
     notices.push(timeoutNotice(clock.elapsed() / 1000, result.kind));
