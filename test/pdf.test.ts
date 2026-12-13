@@ -194,3 +194,55 @@ test("5.9 a hidden run that PDF.js merges into a visible item has its text remov
   assert.match(markdown, /visible end\./);
   assert.ok(!markdown.includes("INJECTION-"), markdown);
 });
+
+/** 100 pages of 200 runs each: an in-thread read takes several times the bound below. */
+function longPdf(): Buffer {
+  return buildPdf(
+    Array.from({ length: 100 }, (_page, page) =>
+      Array.from({ length: 200 }, (_line, line) =>
+        textRun({ text: `Page ${page} line ${line} words.`, x: 72, y: 720 - (line % 60) * 12 }),
+      ).join("\n"),
+    ),
+  );
+}
+
+/** Not an absolute path, nor one starting with ./ or ../: the Worker constructor throws. */
+const UNSTARTABLE = "no-such-folder/pdf-entry.mjs";
+
+// specs/web-fetch.md#pdf, specs/web-fetch.md#extraction-worker
+test("5.9 an in-thread extraction stops at its bound with fewer pages, while timers run", async () => {
+  let ticks = 0;
+  const interval = setInterval(() => {
+    ticks += 1;
+  }, 10);
+  try {
+    const result = await extractPdf(longPdf(), { timeoutMs: 50, entry: UNSTARTABLE });
+    assert.ok(result.unavailable !== undefined, "the extraction ran in this thread");
+    assert.equal(result.outcome, "timeout");
+    assert.ok(result.pages.length < 100, `${result.pages.length} pages read`);
+    assert.ok(ticks >= 1, `the timer fired ${ticks} times during the extraction`);
+  } finally {
+    clearInterval(interval);
+  }
+});
+
+// specs/web-fetch.md#pdf, specs/web-fetch.md#timeout-and-cap
+test("5.9 an in-thread extraction ends within 1000 ms of the abort signal", async () => {
+  const controller = new AbortController();
+  let abortedAt = 0;
+  const timer = setTimeout(() => {
+    abortedAt = performance.now();
+    controller.abort();
+  }, 50);
+  try {
+    await assert.rejects(
+      extractPdf(longPdf(), { timeoutMs: 20_000, signal: controller.signal, entry: UNSTARTABLE }),
+      { message: "WebFetch: cancelled" },
+    );
+    assert.ok(abortedAt > 0, "the abort fired during the extraction");
+    const sinceAbort = performance.now() - abortedAt;
+    assert.ok(sinceAbort <= 1000, `settled ${sinceAbort} ms after the abort`);
+  } finally {
+    clearTimeout(timer);
+  }
+});

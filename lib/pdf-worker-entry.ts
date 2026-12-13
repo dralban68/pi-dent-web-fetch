@@ -20,6 +20,11 @@ interface WorkerRequest {
   readonly pageLimit: number;
 }
 
+// PDF.js is loaded before the worker takes requests and posts `ready`, so a host where it does not
+// load in a worker runs the extraction in the tool's thread (specs/web-fetch.md#extraction-worker):
+// the failed load is the worker's error, whatever the host's `--unhandled-rejections` mode.
+await import("unpdf");
+
 port.on("message", (request: WorkerRequest) => {
   readPages(request.bytes, request.pageLimit, (page) => {
     port.postMessage({ type: "page", ...page });
@@ -28,12 +33,4 @@ port.on("message", (request: WorkerRequest) => {
     (error: unknown) => port.postMessage({ type: "error", message: errorMessage(error) }),
   );
 });
-
-// PDF.js is loaded before `ready`, so a host where it does not load runs the extraction in the
-// tool's thread (specs/web-fetch.md#extraction-worker); a failure here is the worker's error.
-import("unpdf").then(
-  () => port.postMessage({ type: "ready" }),
-  (error: unknown) => {
-    throw error;
-  },
-);
+port.postMessage({ type: "ready" });

@@ -366,36 +366,45 @@ export async function readPages(
 ): Promise<number> {
   const { getDocumentProxy } = await import("unpdf");
   const doc = await getDocumentProxy(bytes, { verbosity: 0 });
-  const total = doc.numPages;
-  const limit = Math.min(total, pageLimit);
-  for (let page = 1; page <= limit && !halted(); page++) {
-    const proxy = await doc.getPage(page);
-    const content = await proxy.getTextContent();
-    const items: RawItem[] = [];
-    for (const item of content.items) {
-      if (!("str" in item) || typeof item.str !== "string") continue;
-      const origin: unknown[] = Array.isArray(item.transform) ? item.transform : [];
-      items.push({
-        s: item.str,
-        eol: item.hasEOL,
-        t: [Number(origin[4]), Number(origin[5])],
-      });
-    }
-    const list = await proxy.getOperatorList();
-    const runs: RawRun[] = [];
-    list.fnArray.forEach((op, index) => {
-      const args: unknown = list.argsArray[index];
-      const a: unknown[] = Array.isArray(args) ? args : [];
-      if (SHOW_OPS.includes(op)) {
-        runs.push({ op, s: glyphText(op === 47 ? a[2] : a[0]) });
-      } else if (RUN_OPS.includes(op)) {
-        runs.push({ op, a: a.map(argOf) });
+  // The parsed document is released however the reading ends (specs/web-fetch.md#pdf).
+  try {
+    const total = doc.numPages;
+    const limit = Math.min(total, pageLimit);
+    for (let page = 1; page <= limit; page++) {
+      // In this thread PDF.js works in microtasks only: the event loop runs here, so that the
+      // bound and the abort signal can halt the reading before the next page (specs/web-fetch.md#pdf).
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (halted()) break;
+      const proxy = await doc.getPage(page);
+      const content = await proxy.getTextContent();
+      const items: RawItem[] = [];
+      for (const item of content.items) {
+        if (!("str" in item) || typeof item.str !== "string") continue;
+        const origin: unknown[] = Array.isArray(item.transform) ? item.transform : [];
+        items.push({
+          s: item.str,
+          eol: item.hasEOL,
+          t: [Number(origin[4]), Number(origin[5])],
+        });
       }
-    });
-    const [x0 = 0, y0 = 0, x1 = 612, y1 = 792] = proxy.view;
-    onPage({ page, total, items, runs, view: [x0, y0, x1, y1] });
+      const list = await proxy.getOperatorList();
+      const runs: RawRun[] = [];
+      list.fnArray.forEach((op, index) => {
+        const args: unknown = list.argsArray[index];
+        const a: unknown[] = Array.isArray(args) ? args : [];
+        if (SHOW_OPS.includes(op)) {
+          runs.push({ op, s: glyphText(op === 47 ? a[2] : a[0]) });
+        } else if (RUN_OPS.includes(op)) {
+          runs.push({ op, a: a.map(argOf) });
+        }
+      });
+      const [x0 = 0, y0 = 0, x1 = 612, y1 = 792] = proxy.view;
+      onPage({ page, total, items, runs, view: [x0, y0, x1, y1] });
+    }
+    return total;
+  } finally {
+    await doc.loadingTask.destroy();
   }
-  return total;
 }
 
 /** A message of the PDF worker, after `ready`. */
