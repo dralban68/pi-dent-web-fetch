@@ -208,6 +208,16 @@ test("details: stale after a 200 past the size cap", async (t) => {
   assert.match(error.message, /exceeds 10485760 bytes/);
 });
 
+// specs/web-fetch.md#details: a 200 that fails the call later is no failing status.
+test("details: stale after a 200 with no media type has httpStatus null", async (t) => {
+  const { stale, error, url } = await staleAfter(t, (server) =>
+    server.route("/doc", (_req, res) => res.writeHead(200).end("bytes")),
+  );
+  assert.equal(stale.httpStatus, null);
+  assert.equal(stale.attempts, 1);
+  assert.equal(error.message, `WebFetch: no media type from ${url}`);
+});
+
 test("details: stale after a 429 with Retry-After 3600", async (t) => {
   const { stale, error, url } = await staleAfter(t, (server) =>
     server.route("/doc", (_req, res) => res.writeHead(429, { "retry-after": "3600" }).end()),
