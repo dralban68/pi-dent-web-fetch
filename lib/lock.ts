@@ -396,9 +396,10 @@ class Hold {
     return this.lease?.lost === true;
   }
 
+  /** Fails when `.lock` does not hold this hold's record, a read that took no lock included. */
   async check(): Promise<void> {
     if (this.ending !== undefined) throw new EntryLockError(this.dir, LOCK_LOST);
-    if (this.lease !== undefined && !(await this.lease.verify())) {
+    if (this.lease === undefined || !(await this.lease.verify())) {
       throw new EntryLockError(this.dir, LOCK_LOST);
     }
   }

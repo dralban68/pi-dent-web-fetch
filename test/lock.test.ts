@@ -338,6 +338,31 @@ test("4.6 a holder whose .lock another record replaced between two renames loses
   assert.equal(await readFile(s.lock, "utf8"), foreign(), "another's .lock is not removed");
 });
 
+// specs/web-fetch.md#entry-lock: a read that found no entry directory took no lock, so a write in it
+// fails its check before its first rename.
+test("4.6 a write within a read hold that took no lock fails its check and renames nothing", async (t) => {
+  const cwd = await tempDir(t);
+  const location: CacheLocation = { dir: join(cwd, "store"), owned: true };
+  const paths = entryPaths(cwd, location.dir, CANONICAL);
+  const failure = await withEntryLock(
+    paths.dir,
+    // The entry directory appears after the read found none: the write creates it.
+    () =>
+      writeEntryFiles(location, paths, {
+        extracted: "first\n",
+        content: "first\n",
+        meta: fixture(),
+      }),
+    { read: true },
+  ).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  assert.ok(failure instanceof EntryLockError);
+  assert.equal(failure.reason, "the lock was lost");
+  assert.deepEqual(await readdir(paths.dir), []);
+});
+
 // specs/web-fetch.md#writing: a call's write removes the temporary files a writer left behind.
 test("4.3 leftover .tmp files are removed by the next write", async (t) => {
   const s = await stored(t);
