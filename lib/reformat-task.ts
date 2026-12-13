@@ -615,6 +615,8 @@ async function endJob(
       notify(`Cannot ask pi-dent for the reformat task: ${error.reason}.`);
       return;
     }
-    notify(`Cannot record the interrupted state in ${paths.meta}: ${failureReason(error)}.`);
+    // specs/web-fetch.md#entry-lock: a wait that ended gives the held-lock reason as it is.
+    const reason = error instanceof EntryLockError ? error.reason : failureReason(error);
+    notify(`Cannot record the interrupted state in ${paths.meta}: ${reason}.`);
   }
 }

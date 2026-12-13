@@ -27,7 +27,7 @@ import {
   type ReformatMeta,
 } from "./cache.ts";
 import { errorMessage } from "./errors.ts";
-import { EntryLockError, heldReason, withEntryLock, withHolds } from "./lock.ts";
+import { EntryLockError, heldReason, parseHolder, withEntryLock, withHolds } from "./lock.ts";
 import {
   chunkBudget,
   chunks as splitChunks,
@@ -296,12 +296,13 @@ class ReformatJob {
 
   /**
    * Runs `work` in a hold of the entry's lock (specs/web-fetch.md#entry-lock), whose wait ends when
-   * `signal` fires; with `read`, it takes no lock when the entry directory does not exist. A failed
-   * or lost hold fails as a write with its reason.
+   * `signal` fires. Each hold of the task starts with a read of the entry: it takes no lock when
+   * the entry directory does not exist, the read then finding the entry replaced, and a write in
+   * it failing its check. A failed or lost hold fails as a write with its reason.
    */
-  private async hold<T>(work: () => Promise<T>, signal: AbortSignal, read = false): Promise<T> {
+  private async hold<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
     try {
-      return await withEntryLock(this.paths.dir, work, { signal, read });
+      return await withEntryLock(this.paths.dir, work, { signal, read: true });
     } catch (error) {
       if (!(error instanceof EntryLockError)) throw error;
       throw new CacheWriteError(error.dir, error.reason, { renamed: false, cut: false });
@@ -314,35 +315,28 @@ class ReformatJob {
    */
   private async begin(): Promise<void> {
     const { sourceSha256, pid, model } = this.input;
-    const proceed = await this.hold(
-      async () => {
-        const entry = await readEntry(this.paths);
-        if (typeof entry === "string" || entry.meta.extractedSha256 !== sourceSha256) {
-          throw new EntryReplaced();
-        }
-        const reformat = entry.meta.reformat;
-        if (reuses(reformat, model, sourceSha256) && reformat !== null) {
-          this.end({ kind: "nothing", meta: reformat });
-          return false;
-        }
-        if (runsElsewhere(reformat, pid, this.input.limits.orphan)) {
-          this.end({ kind: "other", model: reformat.model });
-          return false;
-        }
-        this.chunks = splitChunks(entry.extracted, chunkBudget(this.input.maxTokens));
-        this.chunkShas = this.chunks.map((chunk) => sha256(chunk.text));
-        this.texts = Array.from({ length: this.chunks.length });
-        this.parts = await Promise.all(
-          this.chunks.map((chunk, index) => this.initial(chunk, index)),
-        );
-        await this.write(entry, "running");
-        this.wrote = true;
-        return true;
-      },
-      this.stop.signal,
-      // The start check reads first: an entry directory that is gone was replaced, and is not created.
-      true,
-    );
+    const proceed = await this.hold(async () => {
+      const entry = await readEntry(this.paths);
+      if (typeof entry === "string" || entry.meta.extractedSha256 !== sourceSha256) {
+        throw new EntryReplaced();
+      }
+      const reformat = entry.meta.reformat;
+      if (reuses(reformat, model, sourceSha256) && reformat !== null) {
+        this.end({ kind: "nothing", meta: reformat });
+        return false;
+      }
+      if (runsElsewhere(reformat, pid, this.input.limits.orphan)) {
+        this.end({ kind: "other", model: reformat.model });
+        return false;
+      }
+      this.chunks = splitChunks(entry.extracted, chunkBudget(this.input.maxTokens));
+      this.chunkShas = this.chunks.map((chunk) => sha256(chunk.text));
+      this.texts = Array.from({ length: this.chunks.length });
+      this.parts = await Promise.all(this.chunks.map((chunk, index) => this.initial(chunk, index)));
+      await this.write(entry, "running");
+      this.wrote = true;
+      return true;
+    }, this.stop.signal);
     if (!proceed) return;
     this.report();
     if (!this.parts.includes("pending")) {
@@ -506,9 +500,10 @@ class ReformatJob {
     );
   }
 
-  /** Runs `work`, which fails with `boundError` once the stop bound passes. */
+  /** Runs `work`, which fails with `boundError` once the stop bound passes; past it, never starts. */
   private async bounded(work: () => Promise<void>): Promise<void> {
     const bound = this.bound.signal;
+    if (bound.aborted) throw this.boundError();
     const running = work();
     const result = await new Promise<{ error: unknown } | undefined>((settle) => {
       const onBound = (): void => settle({ error: this.boundError() });
@@ -528,7 +523,10 @@ class ReformatJob {
     if (result !== undefined) throw result.error;
   }
 
-  /** The failure of a last write the stop bound ended: the lock's holder, unless it held the lock. */
+  /**
+   * The failure of a last write the stop bound ended: the lock's holder, unless the last write or
+   * another hold of this task holds the lock.
+   */
   private boundError(): CacheWriteError {
     const lockPath = join(this.paths.dir, ".lock");
     let reason = `the stop bound of ${this.input.limits.stop} ms passed`;
@@ -540,7 +538,8 @@ class ReformatJob {
         // The holder is unknown: the reason names the lock only.
         bytes = undefined;
       }
-      reason = heldReason(lockPath, bytes);
+      const own = bytes !== undefined && parseHolder(bytes)?.job === this.input.jobId;
+      if (!own) reason = heldReason(lockPath, bytes);
     }
     return new CacheWriteError(this.paths.dir, reason, { renamed: false, cut: false });
   }

@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import fsp from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -359,6 +359,64 @@ test("a signal aborted with the replaced cause settles cancelled as replaced", a
     status: "cancelled",
     result: `Reformat of ${CANONICAL} stopped: the entry was replaced by a newer fetch.`,
   });
+});
+
+// specs/web-fetch.md#reformat-task, specs/web-fetch.md#entry-lock: an entry directory removed while
+// the task runs reads as replaced.
+test("a task whose entry directory was removed settles cancelled as replaced", async (t) => {
+  const e = await entry(t, 1);
+  let answer: () => void = () => {};
+  const gate = new Promise<void>((open) => {
+    answer = open;
+  });
+  const fake = controller(async (prompt) => {
+    await gate;
+    return emphasis(prompt);
+  });
+  const task = run(e.input(), fake.controller);
+  await until(() => fake.calls.length === 1);
+  await rm(e.paths.dir, { recursive: true, force: true });
+  answer();
+  assert.deepEqual(await task, {
+    status: "cancelled",
+    result: `Reformat of ${CANONICAL} stopped: the entry was replaced by a newer fetch.`,
+  });
+});
+
+// specs/web-fetch.md#reformat-task: past the stop bound, the last write fails with the bound as its
+// reason while a hold of the task itself still holds the lock.
+test("stop bound: a last write behind the task's own hold names the bound, not the task's lock", async (t) => {
+  const e = await entry(t, 2);
+  const abort = new AbortController();
+  const fake = controller(
+    (prompt, options) => (chunkOf(prompt) === 0 ? emphasis(prompt) : hang(prompt, options)),
+    abort.signal,
+  );
+  const chunkFile = join(e.paths.chunks, "0.json");
+  const realRename = fsp.rename;
+  let renamed: Promise<void> = Promise.resolve();
+  mock.method(fsp, "rename", (from: string, to: string) => {
+    if (to !== chunkFile) return realRename(from, to);
+    // Chunk 0's write holds the lock past the stop bound of the abort it sees.
+    abort.abort(new Error("killed with Task kill"));
+    renamed = new Promise<void>((done) => setTimeout(done, 300)).then(() => realRename(from, to));
+    return renamed;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const outcome = await run(
+    e.input({ limits: { ...e.input().limits, stop: 100 } }),
+    fake.controller,
+  );
+  await renamed;
+  assert.equal(outcome.status, "cancelled");
+  assert.equal(
+    outcome.result,
+    `Reformat of ${CANONICAL} cancelled (killed with Task kill): 0 of 2 chunks settled, 2 pending. Call WebFetch with action "reformat" again to continue.\nCannot record the interrupted state in ${e.paths.meta}: cannot write the cache entry ${e.paths.dir}: the stop bound of 100 ms passed.`,
+  );
 });
 
 /**

@@ -2,7 +2,17 @@
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { access, chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import fsp from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
@@ -1270,6 +1280,37 @@ test("termination: onEnd breaks the job's .lock and .lock.break at once, writes 
   assert.equal(meta.reformat.report, ended.result);
   assert.match(meta.reformat.finishedAt, /^\d{4}-/);
   assert.deepEqual(warnings, []);
+  await fake.reap(job);
+});
+
+// specs/web-fetch.md#reformat-task, specs/web-fetch.md#entry-lock: the onEnd write whose wait ends
+// reports the held-lock reason.
+test("termination: an onEnd write whose wait ends sends the held-lock reason through notify", async (t) => {
+  const s = await setup(t, 1, () => ({ hang: true }));
+  const warnings: string[] = [];
+  const fake = busFor(s);
+  const limits = { lockRefresh: 50, lockLease: 200 };
+  await s.go({}, { events: fake.bus, notify: (message) => warnings.push(message), limits });
+  await until(async () => (await s.meta()).reformat?.state === "running");
+  const job = fake.jobs[0];
+  assert.ok(job !== undefined);
+  const lock = join(s.dir, ".lock");
+  // Another process holds `.lock` and keeps renewing it.
+  await writeFile(lock, jobRecord("another job"), { flag: "wx" });
+  const renew = setInterval(() => {
+    const now = new Date();
+    void utimes(lock, now, now).catch(() => {});
+  }, 20);
+  t.after(() => clearInterval(renew));
+  fake.terminate(job);
+  await job.ended;
+  clearInterval(renew);
+  const holder = JSON.parse(await readFile(lock, "utf8"));
+  assert.deepEqual(warnings, [
+    `pi-dent-web-fetch: Cannot record the interrupted state in ${join(s.dir, "meta.json")}: the lock ${lock} is held by process ${holder.pid}, thread ${holder.thread}, since ${holder.takenAt}.`,
+  ]);
+  assert.equal((await s.meta()).reformat.state, "running");
+  await rm(lock);
   await fake.reap(job);
 });
 
