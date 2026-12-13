@@ -7,8 +7,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import fsp from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { mock, test, type TestContext } from "node:test";
 import { threadId } from "node:worker_threads";
 
 import {
@@ -424,6 +426,55 @@ for (const how of ["abort", "budget"] as const) {
     assert.equal((await e.meta()).reformat?.state, "running");
   });
 }
+
+const FINISHED = (e: Entry) =>
+  `Reformat of ${CANONICAL} finished: stub/fast: 2 of 2 chunks reformatted. Read ${e.paths.content}.`;
+
+// specs/web-fetch.md#reformat-task: "no chunk is pending" is the first case of the end, whatever ended the task.
+test("end: a task aborted right after its last chunk settled assembles content.md and settles completed", async (t) => {
+  const e = await entry(t, 2);
+  const abort = new AbortController();
+  const fake = controller(emphasis, abort.signal);
+  const outcome = await run(e.input(), {
+    ...fake.controller,
+    progress: (update: ProgressUpdate) => {
+      fake.controller.progress(update);
+      if (update.line !== undefined && update.counts?.pending === 0) {
+        abort.abort(new Error("killed with Task kill"));
+      }
+    },
+  });
+  assert.equal(abort.signal.aborted, true);
+  assert.deepEqual(outcome, { status: "completed", result: FINISHED(e) });
+  const meta = await e.meta();
+  assert.equal(meta.reformat?.state, "done");
+  assert.equal(meta.reformat?.report, outcome.result);
+  assert.equal(await readFile(e.paths.content, "utf8"), `_${block(0)}_\n\n_${block(1)}_\n`);
+});
+
+test("end: a task aborted while it assembles keeps done and settles completed", async (t) => {
+  const e = await entry(t, 2);
+  const abort = new AbortController();
+  const fake = controller(emphasis, abort.signal);
+  const realRename = fsp.rename;
+  mock.method(fsp, "rename", async (from: string, to: string) => {
+    // Step 3's first rename: the abort comes while it holds the lock.
+    if (to === e.paths.content) abort.abort(new Error("killed with Task kill"));
+    return realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const outcome = await run(e.input(), fake.controller);
+  assert.equal(abort.signal.aborted, true);
+  assert.deepEqual(outcome, { status: "completed", result: FINISHED(e) });
+  const meta = await e.meta();
+  assert.equal(meta.reformat?.state, "done");
+  assert.equal(meta.reformat?.report, outcome.result);
+  assert.equal(await readFile(e.paths.content, "utf8"), `_${block(0)}_\n\n_${block(1)}_\n`);
+});
 
 // specs/web-fetch.md#reformat-task: a failure starts the stop bound too; the chunks in flight stay pending.
 test("a failed chunk write settles failed and records interrupted, the other chunk pending", async (t) => {

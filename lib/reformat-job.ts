@@ -204,6 +204,10 @@ class ReformatJob {
   private wrote = false;
   /** Whether the last write holds the entry's lock. */
   private holding = false;
+  /** Whether step 3 wrote `done`. */
+  private assembled = false;
+  /** The step 3 last started, settled either way. */
+  private assembling: Promise<void> = Promise.resolve();
   private writes: Promise<void> = Promise.resolve();
   private reason: StopReason | undefined;
   private finished: () => void = () => {};
@@ -407,8 +411,18 @@ class ReformatJob {
     if (!this.parts.includes("pending")) this.enqueue(() => this.assemble());
   }
 
+  /** Step 3, its wait for the lock ending when `signal` fires. */
+  private assemble(signal: AbortSignal = this.stop.signal): Promise<void> {
+    const step = this.assembleOnce(signal);
+    this.assembling = step.then(
+      () => {},
+      () => {},
+    );
+    return step;
+  }
+
   /** Step 3: `extracted.md`, `content.md` and `meta.json` with `done`. */
-  private async assemble(): Promise<void> {
+  private async assembleOnce(signal: AbortSignal): Promise<void> {
     await this.hold(async () => {
       const entry = await this.readOwn();
       const texts = this.chunks.map((chunk, index) => this.texts[index] ?? chunk.text);
@@ -426,8 +440,27 @@ class ReformatJob {
           reformat: { ...meta, report },
         },
       });
-    }, this.stop.signal);
+      this.assembled = true;
+    }, signal);
     this.end({ kind: "complete" });
+  }
+
+  /**
+   * Step 3 for a task that ended with no chunk pending (specs/web-fetch.md#reformat-task): the one
+   * in flight, else a new one, by the stop bound. The reason the task then ends with.
+   */
+  private async lastAssembly(reason: StopReason): Promise<StopReason> {
+    try {
+      await this.bounded(async () => {
+        await this.assembling;
+        if (!this.assembled) await this.assemble(this.bound.signal);
+      });
+      return { kind: "complete" };
+    } catch (error) {
+      if (this.assembled) return { kind: "complete" };
+      if (error instanceof EntryReplaced) return { kind: "replaced" };
+      return reason.kind === "failed" ? reason : { kind: "failed", error };
+    }
   }
 
   /** The cache directory holding the entry: a write of the task creates no `.gitignore` in it. */
@@ -464,19 +497,32 @@ class ReformatJob {
    * for the thread's turn and for the lock included (specs/web-fetch.md#reformat-task).
    */
   private async lastWrite(report: string): Promise<void> {
+    await this.bounded(() =>
+      this.hold(async () => {
+        this.holding = true;
+        const entry = await this.readOwn();
+        await this.write(entry, "interrupted", report);
+      }, this.bound.signal),
+    );
+  }
+
+  /** Runs `work`, which fails with `boundError` once the stop bound passes. */
+  private async bounded(work: () => Promise<void>): Promise<void> {
     const bound = this.bound.signal;
-    const write = this.hold(async () => {
-      this.holding = true;
-      const entry = await this.readOwn();
-      await this.write(entry, "interrupted", report);
-    }, bound);
+    const running = work();
     const result = await new Promise<{ error: unknown } | undefined>((settle) => {
       const onBound = (): void => settle({ error: this.boundError() });
       if (bound.aborted) onBound();
       else bound.addEventListener("abort", onBound, { once: true });
-      write.then(
-        () => settle(undefined),
-        (error: unknown) => settle({ error }),
+      running.then(
+        () => {
+          bound.removeEventListener("abort", onBound);
+          settle(undefined);
+        },
+        (error: unknown) => {
+          bound.removeEventListener("abort", onBound);
+          settle({ error });
+        },
       );
     });
     if (result !== undefined) throw result.error;
@@ -582,7 +628,11 @@ class ReformatJob {
 
   /** The settlement, after the last write of its case (specs/web-fetch.md#reformat-task). */
   private async settle(): Promise<JobOutcome> {
-    const reason = this.reason ?? { kind: "failed", error: new Error("the task ended") };
+    let reason: StopReason = this.reason ?? { kind: "failed", error: new Error("the task ended") };
+    // "No chunk is pending" is the first case of the end, whatever ended the task.
+    if (BOUNDED.includes(reason.kind) && this.wrote && !this.parts.includes("pending")) {
+      reason = await this.lastAssembly(reason);
+    }
     const url = this.input.canonicalUrl;
     const again = `Call WebFetch with action "reformat" again to continue.`;
     switch (reason.kind) {
