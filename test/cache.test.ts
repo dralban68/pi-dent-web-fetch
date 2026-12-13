@@ -96,7 +96,7 @@ test("4.1 leaves an existing cache .gitignore and the project's own unchanged", 
   await assert.rejects(readFile(join(cwd, ".gitignore")), { code: "ENOENT" });
 });
 
-test("4.2 an unreformatted entry holds content.md and meta.json with every field, no extracted.md", async (t) => {
+test("4.2 an unreformatted entry holds content.md, meta.json with every field and the raw file, no extracted.md", async (t) => {
   const server = await startServer(t);
   const cwd = await tempDir(t);
   server.route("/doc", (_req, res) => {
@@ -117,9 +117,10 @@ test("4.2 an unreformatted entry holds content.md and meta.json with every field
   assert.equal(details.absolutePath, join(cwd, details.path));
   assert.equal(details.extractedPath, details.path);
   const dir = join(cwd, details.path, "..");
-  assert.deepEqual((await readdir(dir)).toSorted(), ["content.md", "meta.json"]);
+  assert.deepEqual((await readdir(dir)).toSorted(), ["content.md", "file.html", "meta.json"]);
   const meta = await readMeta(cwd, details.path);
   assert.deepEqual(Object.keys(meta).toSorted(), [
+    "accept",
     "bytes",
     "canonicalUrl",
     "contentModel",
@@ -151,7 +152,9 @@ test("4.2 an unreformatted entry holds content.md and meta.json with every field
   assert.match(String(meta.fetchedAt), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
   assert.equal(sha256(await readFile(join(dir, "content.md"), "utf8")), meta.contentSha256);
   assert.equal(meta.extractedSha256, meta.contentSha256);
-  assert.equal(meta.fileSha256, null);
+  assert.equal(meta.fileName, "file.html");
+  assert.equal(meta.fileBytes, meta.bytes);
+  assert.equal(meta.fileSha256, sha256Bytes(await readFile(join(dir, "file.html"))));
 });
 
 test("4.2 URLs with one canonical form share one entry", async (t) => {

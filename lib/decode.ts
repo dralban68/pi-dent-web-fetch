@@ -91,6 +91,44 @@ export function fileExtension(contentType: string | null, finalUrl: string): str
   return match?.[1]?.toLowerCase() ?? "bin";
 }
 
+/** The raw file's extension of a text kind (specs/web-fetch.md#raw-file), per media type. */
+const RAW_EXTENSIONS = new Map<string, string>([
+  ["text/html", "html"],
+  ["application/xhtml+xml", "xhtml"],
+  ["text/markdown", "md"],
+  ["text/x-markdown", "md"],
+  ["text/plain", "txt"],
+  ["text/csv", "csv"],
+  ["application/json", "json"],
+  ["text/xml", "xml"],
+  ["application/xml", "xml"],
+  ["application/rss+xml", "rss"],
+  ["application/atom+xml", "atom"],
+]);
+
+/**
+ * The raw file's extension (specs/web-fetch.md#raw-file): the map's value for a text kind, else
+ * the stored file's (specs/web-fetch.md#stored-files).
+ */
+export function rawExtension(contentType: string | null, finalUrl: string): string {
+  const type = mediaType(contentType);
+  if (type !== null) {
+    const mapped = RAW_EXTENSIONS.get(type) ?? (type.endsWith("+json") ? "json" : undefined);
+    if (mapped !== undefined) return mapped;
+  }
+  return fileExtension(contentType, finalUrl);
+}
+
+/**
+ * The media type of an entry the reformat skips (specs/web-fetch.md#reformat-model): data text and
+ * `text/plain`; undefined for any other.
+ */
+export function skipsReformat(contentType: string): string | undefined {
+  const type = mediaType(contentType);
+  if (type === null) return undefined;
+  return type === "text/plain" || isDataMediaType(type) ? type : undefined;
+}
+
 function headerCharset(contentType: string | null): string | undefined {
   if (contentType === null) return undefined;
   const match = /;\s*charset\s*=\s*"?([^";\s]+)"?/i.exec(contentType);

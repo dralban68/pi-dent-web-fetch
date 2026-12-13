@@ -27,13 +27,22 @@ import {
   type WriteOutcome,
 } from "./cache.ts";
 import type { Environment, WebConfig } from "./config.ts";
-import { contentKind, decodeBody, fileExtension, type ContentKind } from "./decode.ts";
+import {
+  contentKind,
+  decodeBody,
+  isTextMediaType,
+  mediaType,
+  rawExtension,
+  skipsReformat,
+  type ContentKind,
+} from "./decode.ts";
 import {
   STAGES,
   WebFetchError,
   WebFetchTimeoutError,
   cancelledError,
   errorMessage,
+  withParts,
   type Stage,
   type TimeoutStage,
 } from "./errors.ts";
@@ -45,7 +54,16 @@ import {
   type WorkerEntry,
 } from "./extract-worker.ts";
 import { timeoutNotice, type FallbackKind } from "./fallback.ts";
-import { fetchPage, systemResolver, type FetchResponse, type Resolver } from "./http.ts";
+import {
+  ACCEPT,
+  BACKOFF_MS,
+  MAX_ATTEMPTS,
+  backoffMs,
+  fetchPage,
+  systemResolver,
+  type FetchResponse,
+  type Resolver,
+} from "./http.ts";
 import { chooseLocation, relativeUnder, type CacheLocation } from "./location.ts";
 import type { EventBus } from "./extension-task.ts";
 import {
@@ -117,6 +135,13 @@ export const WebFetchSchema = Type.Object({
       description: `Seconds the call may take, default ${DEFAULT_TIMEOUT_SECONDS}; for action reformat, the task's time budget, default ${DEFAULT_BUDGET_SECONDS}`,
     }),
   ),
+  accept: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: 256,
+      description: "The Accept header to send, e.g. application/rss+xml for a feed",
+    }),
+  ),
 });
 
 export const WEBFETCH_DESCRIPTION =
@@ -131,15 +156,37 @@ export interface StoredFileDetails {
   readonly bytes: number;
 }
 
+/** `details.error` of a `stale` result (specs/web-fetch.md#details). */
+export interface FetchErrorDetails {
+  readonly message: string;
+  readonly code: string | null;
+  readonly httpStatus: number | null;
+  readonly attempts: number;
+  readonly retryAfter: number | null;
+}
+
 export interface WebFetchDetails {
   readonly status: FetchStatus;
   readonly path: string;
   readonly extractedPath: string;
   readonly absolutePath: string;
+  /** The absolute path of `content.md`. */
+  readonly contentPath: string;
   readonly cacheDir: string;
+  /** The final URL (specs/web-fetch.md#details). */
   readonly url: string;
+  /** The `url` parameter as given. */
+  readonly requestedUrl: string;
   readonly canonicalUrl: string;
   readonly finalUrl: string;
+  /** The absolute path of the raw file, null when the entry holds none (specs/web-fetch.md#raw-file). */
+  readonly rawPath: string | null;
+  readonly contentType: string;
+  readonly etag: string | null;
+  readonly lastModified: string | null;
+  readonly httpStatus: number | null;
+  readonly attempts: number;
+  readonly error: FetchErrorDetails | null;
   readonly title: string | null;
   readonly fetchedAt: string;
   readonly length: number;
@@ -162,6 +209,16 @@ export interface WebFetchDetails {
 export interface WebFetchProgress {
   readonly stage: Stage;
   readonly elapsedMs: number;
+  /** For the `retry` stage: the retry's number and what failed the attempt before it. */
+  readonly retry?: number;
+  readonly cause?: string;
+}
+
+/** The progress of a `retry` stage (specs/web-fetch.md#progress). */
+interface RetryProgress {
+  readonly text: string;
+  readonly retry: number;
+  readonly cause: string;
 }
 
 export type ProgressUpdate = (update: AgentToolResult<WebFetchProgress>) => void;
@@ -172,6 +229,8 @@ export interface WebFetchLimits extends TaskLimits {
   readonly deadline?: number;
   readonly idle?: number;
   readonly reserve?: number;
+  /** `backoff` of specs/web-fetch.md#retries. */
+  readonly backoff?: number;
 }
 
 /** The test seam of specs/web-fetch.md#test-seam. */
@@ -217,6 +276,7 @@ export interface WebFetchParams {
   readonly wait?: unknown;
   readonly cache?: string | undefined;
   readonly timeout?: number | undefined;
+  readonly accept?: string | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -253,6 +313,10 @@ class CallClock {
   private readonly timings = new Map<Stage, number>();
   private readonly onUpdate: ProgressUpdate | undefined;
   private current: Stage = "cache";
+  /** The attempts this call started (specs/web-fetch.md#retries). */
+  attempts = 0;
+  /** The status of the last attempt's final response; null when it had none (specs/web-fetch.md#details). */
+  httpStatus: number | null = null;
 
   constructor(call: {
     start: number;
@@ -293,12 +357,16 @@ class CallClock {
   }
 
   /** Starts a stage: the progress update, and its time until the returned function is called. */
-  begin(stage: Stage): () => void {
+  begin(stage: Stage, retry?: RetryProgress): () => void {
     this.current = stage;
     const at = performance.now();
+    const elapsedMs = Math.floor(at - this.start);
     this.onUpdate?.({
-      content: [{ type: "text", text: `WebFetch: ${stage}` }],
-      details: { stage, elapsedMs: Math.floor(at - this.start) },
+      content: [{ type: "text", text: retry?.text ?? `WebFetch: ${stage}` }],
+      details:
+        retry === undefined
+          ? { stage, elapsedMs }
+          : { stage, elapsedMs, retry: retry.retry, cause: retry.cause },
     });
     let ended = false;
     return () => {
@@ -323,8 +391,9 @@ class CallClock {
     stage: Stage,
     bounds: { readonly deadline: boolean; readonly idle?: boolean },
     work: (signal: AbortSignal) => Promise<T>,
+    retry?: RetryProgress,
   ): Promise<T> {
-    const end = this.begin(stage);
+    const end = this.begin(stage, retry);
     const sources: AbortSignal[] = [bounds.deadline ? this.signal : this.caller].filter(
       (source): source is AbortSignal => source !== undefined,
     );
@@ -347,11 +416,66 @@ class CallClock {
     }
   }
 
-  /** The `resolve`, `request` and `body` stages of the fetch, bounded by `idle` and the deadline. */
+  /**
+   * The attempts of the fetch and the `retry` stages between them (specs/web-fetch.md#retries); the
+   * error of the call's last attempt ends in its parts.
+   */
   async fetch(
     url: string,
     options: WebFetchOptions,
     validators: Meta | undefined,
+    accept: string,
+  ): Promise<FetchResponse> {
+    const backoff = options.limits?.backoff ?? BACKOFF_MS;
+    for (;;) {
+      this.attempts += 1;
+      let failure: WebFetchError;
+      try {
+        const response = await this.attempt(url, options, validators, accept);
+        this.httpStatus = response.status;
+        return response;
+      } catch (error) {
+        if (!(error instanceof WebFetchError) || error.kind !== "fetch") throw error;
+        failure = error;
+      }
+      this.httpStatus = failure.httpStatus;
+      const n = this.attempts;
+      const parts = [
+        ...(n > 1 ? [`after ${n} attempts`] : []),
+        ...(failure.retryAfter === null ? [] : [`Retry-After ${failure.retryAfter} s`]),
+      ];
+      if (!failure.retryable || n >= MAX_ATTEMPTS) throw withParts(failure, parts, {});
+      const waitMs = Math.max(backoffMs(n, backoff), (failure.retryAfter ?? 0) * 1000);
+      // specs/web-fetch.md#retries: no retry whose wait would end at or after the deadline.
+      if (this.elapsed() + waitMs >= this.deadlineMs) throw withParts(failure, parts, {});
+      const cause =
+        failure.httpStatus === null
+          ? (failure.code ??
+            (failure instanceof WebFetchTimeoutError ? `timed out in ${failure.stage}` : "failed"))
+          : `HTTP ${failure.httpStatus}`;
+      const progress: RetryProgress = {
+        text: `WebFetch: retry ${n} of ${MAX_ATTEMPTS - 1} in ${(waitMs / 1000).toFixed(1)} s (${cause})`,
+        retry: n,
+        cause,
+      };
+      try {
+        await this.run("retry", { deadline: true }, (signal) => delay(waitMs, signal), progress);
+      } catch (error) {
+        if (!(error instanceof WebFetchError) || error.kind !== "fetch") throw error;
+        throw withParts(error, parts, {
+          httpStatus: failure.httpStatus,
+          retryAfter: failure.retryAfter,
+        });
+      }
+    }
+  }
+
+  /** One attempt: the `resolve`, `request` and `body` stages of its hops, bounded by `idle` and the deadline. */
+  private async attempt(
+    url: string,
+    options: WebFetchOptions,
+    validators: Meta | undefined,
+    accept: string,
   ): Promise<FetchResponse> {
     const stall: TimeoutStage | undefined =
       this.stall === "resolve" || this.stall === "request" || this.stall === "body"
@@ -361,6 +485,7 @@ class CallClock {
       url,
       userAgent: USER_AGENT,
       validators,
+      accept,
       signal: this.signal,
       resolve: options.resolve ?? systemResolver,
       allowedAddresses: new Set((options.allowedAddresses ?? []).map(canonicalIp)),
@@ -374,7 +499,9 @@ class CallClock {
     } catch (error) {
       // The request layer times its errors from its own start; the call's are from `execute`.
       if (error instanceof WebFetchTimeoutError) {
-        throw new WebFetchTimeoutError(error.stage, this.elapsed() / 1000, this.url);
+        throw new WebFetchTimeoutError(error.stage, this.elapsed() / 1000, this.url, {
+          retryable: error.retryable,
+        });
       }
       throw error;
     }
@@ -422,6 +549,22 @@ class CallClock {
   }
 }
 
+/** Resolves after `ms`, however long (specs/web-fetch.md#timeout-and-cap); rejects when `signal` fires. */
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((done, fail) => {
+    const cancel = stepTimer(ms, () => {
+      signal.removeEventListener("abort", onAbort);
+      done();
+    });
+    function onAbort(): void {
+      cancel();
+      fail(new Error("the wait was aborted"));
+    }
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /** specs/web-fetch.md#result-text: the preview, not splitting a surrogate pair. */
 function preview(content: string): string {
   if (content.length <= PREVIEW_CHARS) return content;
@@ -461,6 +604,7 @@ function resultText(
     `Title: ${details.title ?? "(none)"}`,
     `URL: ${details.finalUrl}`,
     `Fetched at: ${details.fetchedAt}`,
+    ...(details.attempts > 1 ? [`Attempts: ${details.attempts}`] : []),
     `Length: ${content.length} characters`,
     ...(details.plainText
       ? ["Extraction: fallback (the full extraction timed out; refresh to retry)"]
@@ -620,6 +764,12 @@ function writeStage(
   );
 }
 
+/** What a fetch sends: its `Accept` value, and the entry whose validators it carries, if any (specs/web-fetch.md#freshness). */
+interface FetchPlan {
+  readonly accept: string;
+  readonly validators: Meta | undefined;
+}
+
 async function fetchAndStore(
   params: WebFetchParams,
   canonical: string,
@@ -629,15 +779,18 @@ async function fetchAndStore(
   notices: string[],
   clock: CallClock,
   options: WebFetchOptions,
+  plan: FetchPlan,
 ): Promise<Served> {
-  const response = await clock.fetch(
-    canonical,
-    options,
-    params.refresh === true ? undefined : previous?.meta,
-  );
+  const response = await clock.fetch(canonical, options, plan.validators, plan.accept);
   const now = new Date().toISOString();
   if (response.status === 304 && previous !== undefined) {
-    const meta: Meta = { ...previous.meta, fetchedAt: now };
+    // specs/web-fetch.md#freshness: a 304's validators replace the entry's; the raw file stays.
+    const meta: Meta = {
+      ...previous.meta,
+      fetchedAt: now,
+      etag: response.etag ?? previous.meta.etag,
+      lastModified: response.lastModified ?? previous.meta.lastModified,
+    };
     const written = await writeStage(clock, location, paths, {
       extracted: previous.extracted,
       content: previous.content,
@@ -651,9 +804,11 @@ async function fetchAndStore(
     };
   }
   const kind = contentKind(response.contentType, response.finalUrl);
+  // specs/web-fetch.md#raw-file: every fetch stores the body as the raw file.
+  const fileName = `file.${rawExtension(response.contentType, response.finalUrl)}`;
+  const raw = [filePath(paths.dir, fileName), response.body] as const;
   if (kind === "pdf" || kind === "binary") {
     // specs/web-fetch.md#stored-files, specs/web-fetch.md#pdf: the body is stored unchanged; a PDF's text is extracted.
-    const fileName = `file.${fileExtension(response.contentType, response.finalUrl)}`;
     let markdown = "";
     if (kind === "pdf") {
       markdown = await clock.run("extract", { deadline: true }, (signal) =>
@@ -670,6 +825,7 @@ async function fetchAndStore(
       etag: response.etag,
       lastModified: response.lastModified,
       title: null,
+      accept: plan.accept,
       bytes: response.body.length,
       fileName,
       fileBytes: response.body.length,
@@ -679,7 +835,7 @@ async function fetchAndStore(
       reformat: null,
     };
     const stored = await writeStage(clock, location, paths, {
-      file: [filePath(paths.dir, fileName), response.body],
+      file: raw,
       extracted: markdown,
       content: markdown,
       meta,
@@ -726,16 +882,18 @@ async function fetchAndStore(
     contentType: response.contentType ?? "",
     etag: response.etag,
     lastModified: response.lastModified,
+    accept: plan.accept,
     title: result.outcome === "fallback" ? null : result.title,
     bytes: response.body.length,
-    fileName: null,
-    fileBytes: null,
+    fileName,
+    fileBytes: response.body.length,
     plainText: result.outcome === "fallback",
     extractedSha256: sha256(result.markdown),
     contentModel: null,
     reformat: null,
   };
   const stored = await writeStage(clock, location, paths, {
+    file: raw,
     extracted: result.markdown,
     content: result.markdown,
     meta,
@@ -786,6 +944,7 @@ const sharedReformatInstance = createReformatInstance();
 function checkParams(params: WebFetchParams): {
   action: "fetch" | "reformat";
   maxAgeHours: number;
+  accept: string;
 } {
   if (Object.hasOwn(params, "reformat")) {
     throw new WebFetchError("input", 'WebFetch: reformat was removed; pass action: "reformat"');
@@ -804,7 +963,14 @@ function checkParams(params: WebFetchParams): {
   if (action !== "fetch" && action !== "reformat") {
     throw new WebFetchError("input", 'WebFetch: action must be "fetch" or "reformat"');
   }
-  return { action, maxAgeHours };
+  const accept = params.accept ?? ACCEPT;
+  if (accept.length < 1 || accept.length > 256 || !/^[\x20-\x7e]+$/.test(accept)) {
+    throw new WebFetchError(
+      "input",
+      "WebFetch: accept must be 1 to 256 printable ASCII characters",
+    );
+  }
+  return { action, maxAgeHours, accept };
 }
 
 /**
@@ -837,7 +1003,7 @@ export async function runWebFetch(
   options: WebFetchOptions = {},
 ): Promise<AgentToolResult<WebFetchDetails>> {
   const startedAt = performance.now();
-  const { action, maxAgeHours } = checkParams(params);
+  const { action, maxAgeHours, accept } = checkParams(params);
   const limits = options.limits ?? {};
   const { deadlineMs: deadline, budgetMs } = callTimes(params, action, limits);
   const url = validateUrl(params.url);
@@ -855,7 +1021,15 @@ export async function runWebFetch(
   const settled = new AbortController();
   try {
     return await boundTurns(settled.signal, () =>
-      runCall(params, ctx, config, clock, canonical, { action, maxAgeHours, budgetMs }, options),
+      runCall(
+        params,
+        ctx,
+        config,
+        clock,
+        canonical,
+        { action, maxAgeHours, budgetMs, accept },
+        options,
+      ),
     );
   } finally {
     settled.abort();
@@ -869,10 +1043,10 @@ async function runCall(
   config: WebConfig | (() => WebConfig),
   clock: CallClock,
   canonical: string,
-  call: { action: "fetch" | "reformat"; maxAgeHours: number; budgetMs: number },
+  call: { action: "fetch" | "reformat"; maxAgeHours: number; budgetMs: number; accept: string },
   options: WebFetchOptions,
 ): Promise<AgentToolResult<WebFetchDetails>> {
-  const { maxAgeHours } = call;
+  const { maxAgeHours, accept } = call;
   const notices: string[] = [];
   const cached = await clock.run("cache", { deadline: true, idle: true }, async () => {
     const webConfig = typeof config === "function" ? config() : config;
@@ -896,8 +1070,16 @@ async function runCall(
 
   let served: Served;
   let staleAfterTimeout = false;
+  let failure: WebFetchError | undefined;
   const age = entry === undefined ? Number.NaN : Date.now() - Date.parse(entry.meta.fetchedAt);
-  if (entry !== undefined && params.refresh !== true && age < maxAgeHours * 3_600_000) {
+  // specs/web-fetch.md#freshness: an entry without a raw file, or of another `Accept` value, is
+  // fetched as with `refresh`.
+  const usable =
+    entry !== undefined &&
+    params.refresh !== true &&
+    entry.meta.fileName != null &&
+    (entry.meta.accept ?? ACCEPT) === accept;
+  if (usable && age < maxAgeHours * 3_600_000) {
     served = { entry, status: "cached" };
   } else {
     try {
@@ -910,6 +1092,7 @@ async function runCall(
         notices,
         clock,
         options,
+        { accept, validators: usable ? entry.meta : undefined },
       );
     } catch (error) {
       if (entry === undefined || !(error instanceof WebFetchError) || error.kind !== "fetch") {
@@ -924,15 +1107,17 @@ async function runCall(
       );
       served = { entry, status: "stale" };
       staleAfterTimeout = error instanceof WebFetchTimeoutError;
+      failure = error;
     }
   }
 
   let final = served.entry;
   let task: TaskDetails | null = null;
   // specs/web-fetch.md#reformat-model: only `action` `reformat` requests the reformat.
+  const unformatted = skipsReformat(final.meta.contentType);
   if (call.action === "reformat") {
     if (staleAfterTimeout) notices.push("Reformat skipped: the fetch timed out.");
-    else {
+    else if (unformatted === undefined) {
       const started = await reformatStep(clock, {
         entry: final,
         paths,
@@ -950,11 +1135,14 @@ async function runCall(
       final = started.entry;
       task = started.task;
       notices.push(...started.notices);
-    }
+    } else notices.push(`Reformat skipped: ${unformatted} bodies are not reformatted.`);
   }
   const meta = final.meta;
+  const type = mediaType(meta.contentType);
+  // specs/web-fetch.md#stored-files: an entry stores a file when its media type is no text kind.
+  const storesFile = type !== null && !isTextMediaType(type);
   const storedFile =
-    meta.fileName == null
+    meta.fileName == null || !storesFile
       ? null
       : (() => {
           const absolutePath = filePath(paths.dir, meta.fileName);
@@ -985,10 +1173,34 @@ async function runCall(
     extractedPath:
       final.extracted === final.content ? paths.displayContent : paths.displayExtracted,
     absolutePath: paths.content,
+    contentPath: paths.content,
     cacheDir: location.dir,
-    url: params.url,
+    url: final.meta.finalUrl,
+    requestedUrl: params.url,
     canonicalUrl: canonical,
     finalUrl: final.meta.finalUrl,
+    rawPath: meta.fileName == null ? null : filePath(paths.dir, meta.fileName),
+    contentType: meta.contentType,
+    etag: meta.etag,
+    lastModified: meta.lastModified,
+    // specs/web-fetch.md#details: on `stale`, only a status that failed the call.
+    httpStatus:
+      served.status === "cached"
+        ? null
+        : failure === undefined
+          ? clock.httpStatus
+          : failure.httpStatus,
+    attempts: clock.attempts,
+    error:
+      failure === undefined
+        ? null
+        : {
+            message: failure.message,
+            code: failure.code,
+            httpStatus: failure.httpStatus,
+            attempts: clock.attempts,
+            retryAfter: failure.retryAfter,
+          },
     title: final.meta.title,
     fetchedAt: final.meta.fetchedAt,
     length: final.content.length,
