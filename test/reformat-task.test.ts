@@ -3,8 +3,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { access, chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import fsp from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { mock, test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import type { WebConfig } from "../lib/config.ts";
@@ -1033,6 +1035,48 @@ test("timeout-and-cap: a stalled reformat stage serves the entry with the skip n
     ),
   );
   assert.equal(s.stub.prompts.length, 0);
+});
+
+// specs/web-fetch.md#timeout-and-cap, specs/web-fetch.md#entry-lock: a task the decision registered is
+// reported even when the deadline passes while the decision hold is released.
+test("timeout-and-cap: a deadline that passes while the decision hold ends reports the registered task", async (t) => {
+  const s = await setup(t, 1);
+  const fake = busFor(s);
+  const deadline = 1000;
+  const lock = join(s.dir, ".lock");
+  let registered = false;
+  const emit = fake.bus.emit.bind(fake.bus);
+  const bus = {
+    emit(channel: string, data: unknown): void {
+      emit(channel, data);
+      if ((data as { action?: unknown }).action === "register") registered = true;
+    },
+  };
+  const realUnlink = fsp.unlink;
+  let start = 0;
+  let delayed = false;
+  mock.method(fsp, "unlink", async (path: string) => {
+    // The decision hold's release: its removal of `.lock` lands only after the deadline.
+    if (registered && !delayed && path === lock) {
+      delayed = true;
+      await sleep(Math.max(0, start + deadline + 100 - performance.now()));
+    }
+    return realUnlink(path);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  start = performance.now();
+  const result = await s.go({}, { events: bus, limits: { deadline } });
+  assert.equal(delayed, true, "the decision hold's release was delayed past the deadline");
+  assert.deepEqual(result.details.task, { taskId: "t1", joined: false });
+  assert.equal(
+    result.details.notices.some((notice) => notice.startsWith("Reformat skipped")),
+    false,
+  );
+  assert.equal((await fake.jobs[0]?.settled)?.status, "completed");
 });
 
 // specs/web-fetch.md#stale-copy, specs/web-fetch.md#reformat-model: a timed-out refetch starts no task.

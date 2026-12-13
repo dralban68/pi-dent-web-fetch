@@ -220,6 +220,11 @@ export interface StageInput {
   readonly instance: ReformatInstance;
   /** The stage's signal: nothing starts once it fired. */
   readonly signal: AbortSignal;
+  /**
+   * Called with the outcome once the decision started or joined a task, before the decision hold
+   * ends: the call reports that task even when its deadline passes while the hold is released.
+   */
+  readonly decided?: ((outcome: StageOutcome) => void) | undefined;
 }
 
 export interface StageOutcome {
@@ -289,9 +294,15 @@ export async function reformatStage(input: StageInput): Promise<StageOutcome> {
   }
   // specs/web-fetch.md#entry-lock: the decision hold lasts until `register` or a standalone task's
   // `run` has returned; its wait ends at the stage's bound.
-  return withEntryLock(input.paths.dir, () => decide(input, modelString, model, piDent), {
-    signal: input.signal,
-  });
+  return withEntryLock(
+    input.paths.dir,
+    async () => {
+      const outcome = await decide(input, modelString, model, piDent);
+      if (outcome.task !== null) input.decided?.(outcome);
+      return outcome;
+    },
+    { signal: input.signal },
+  );
 }
 
 /** `ready`'s value, or a rejection once the stage's signal fired: the stage then fails at its bound. */

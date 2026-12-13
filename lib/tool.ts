@@ -1105,18 +1105,27 @@ function taskRuns(
 
 /**
  * The `reformat` stage (specs/web-fetch.md#timeout-and-cap, specs/web-fetch.md#reformat-model): bounded
- * by the deadline, which, once passed, skips the reformat instead of failing the call.
+ * by the deadline, which, once passed, skips the reformat instead of failing the call. A task the
+ * decision started or joined is reported even when the deadline passes after it.
  */
 async function reformatStep(
   clock: CallClock,
-  input: Omit<StageInput, "signal">,
+  input: Omit<StageInput, "signal" | "decided">,
 ): Promise<StageOutcome> {
+  const decision: { outcome?: StageOutcome } = {};
   try {
     return await clock.run("reformat", { deadline: true }, (signal) =>
-      reformatStage({ ...input, signal }),
+      reformatStage({
+        ...input,
+        signal,
+        decided: (outcome) => {
+          decision.outcome = outcome;
+        },
+      }),
     );
   } catch (error) {
     if (!(error instanceof WebFetchTimeoutError)) throw error;
+    if (decision.outcome !== undefined) return decision.outcome;
     const seconds = /after (\S+) s/.exec(error.message)?.[1] ?? (clock.elapsed() / 1000).toFixed(1);
     return {
       entry: input.entry,
