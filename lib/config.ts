@@ -38,9 +38,21 @@ export interface ConfigDependencies {
   readonly readFile?: (path: string) => string | undefined;
 }
 
-export function layerPaths(cwd: string, homeDir: string): { global: string; project: string } {
+export const ENV_GLOBAL_DIR = "PI_DENT_DIR";
+
+/** specs/web-fetch.md#configuration: `PI_DENT_DIR` when set and not empty, else `<homeDir>/.pi/pi-dent`. */
+export function globalDir(homeDir: string, env: Environment = {}): string {
+  const value = env[ENV_GLOBAL_DIR];
+  return value !== undefined && value !== "" ? value : join(homeDir, ".pi", "pi-dent");
+}
+
+export function layerPaths(
+  cwd: string,
+  homeDir: string,
+  env: Environment = {},
+): { global: string; project: string } {
   return {
-    global: join(homeDir, ".pi", "pi-dent", "pi-dent.conf"),
+    global: join(globalDir(homeDir, env), "pi-dent.conf"),
     project: join(cwd, ".pi", "pi-dent", "pi-dent.conf"),
   };
 }
@@ -220,7 +232,7 @@ export function loadWebConfig(dependencies: ConfigDependencies): WebConfig {
   const homeDir = dependencies.homeDir ?? homedir();
   const env = dependencies.env ?? process.env;
   const readFile = dependencies.readFile ?? readText;
-  const paths = layerPaths(dependencies.cwd, homeDir);
+  const paths = layerPaths(dependencies.cwd, homeDir, env);
   const layerOf = (path: string): ConfigLayer | undefined => {
     const text = readFile(path);
     return text === undefined ? undefined : parseLayer(path, text, dependencies.cwd, env);

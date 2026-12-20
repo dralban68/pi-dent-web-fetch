@@ -74,6 +74,26 @@ const INVENTORY = [
   { provider: "gw", id: "org/model:free", reasoning: false },
 ];
 
+test("8 the global layer is in PI_DENT_DIR when set, else in <homeDir>/.pi/pi-dent", () => {
+  const text = '{ "web": { "reformatModel": "a/b" } }';
+  const read = (env: Record<string, string>) =>
+    loadWebConfig({
+      cwd: "/work",
+      homeDir: "/home/u",
+      env,
+      readFile: (path) => ({ "/alpha/pi-dent/pi-dent.conf": text, [GLOBAL]: text })[path],
+    }).reformatModel;
+  assert.equal(GLOBAL, join("/home/u", ".pi", "pi-dent", "pi-dent.conf"));
+  assert.equal(
+    layerPaths("/work", "/home/u", { PI_DENT_DIR: "/alpha/pi-dent" }).global,
+    join("/alpha/pi-dent", "pi-dent.conf"),
+  );
+  assert.equal(read({ PI_DENT_DIR: "/alpha/pi-dent" }), "a/b");
+  assert.equal(read({ PI_DENT_DIR: "/elsewhere" }), undefined);
+  assert.equal(read({ PI_DENT_DIR: "" }), "a/b");
+  assert.equal(read({}), "a/b");
+});
+
 test("7.1 resolves concrete selectors, thinking suffixes and colons in ids", () => {
   assert.deepEqual(resolveModelString("p/plain", INVENTORY, undefined), {
     model: INVENTORY[0],
