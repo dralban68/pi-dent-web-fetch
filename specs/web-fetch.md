@@ -887,7 +887,7 @@ and that of a worker stopped at its bound instead. Data text ([data text](#data-
 worker.
 
 Extraction, fallback and PDF workers MUST start with `execArgv` taken from `PI_DENT_WORKER_EXECARGV`
-of the environment, read at each start (pi-dent-agent `specs/package.md`). When it is unset, empty or
+of the environment, read at each start (pi-dent-agent `specs/package.md#worker-execargv`). When it is unset, empty or
 blank, they get an empty list and never inherit the host's `process.execArgv`. In particular,
 launching the host with `--input-type=module` MUST NOT force extraction into the host thread.
 Otherwise the value MUST be a JSON array of strings, used in order and unchanged. Any other value
