@@ -886,9 +886,14 @@ that throws or exits on its own after it was ready fails the call with the tool 
 and that of a worker stopped at its bound instead. Data text ([data text](#data-text)) needs no
 worker.
 
-Extraction, fallback and PDF workers MUST start without inheriting the host's `process.execArgv`.
-In particular, launching the host with `--input-type=module` MUST NOT force extraction into the
-host thread.
+Extraction, fallback and PDF workers MUST start with `execArgv` taken from `PI_DENT_WORKER_EXECARGV`
+of the environment, read at each start (pi-dent-agent `specs/package.md`). When it is unset, empty or
+blank, they get an empty list and never inherit the host's `process.execArgv`. In particular,
+launching the host with `--input-type=module` MUST NOT force extraction into the host thread.
+Otherwise the value MUST be a JSON array of strings, used in order and unchanged. Any other value
+MUST make the start fail as a construction that throws, with the reason
+`PI_DENT_WORKER_EXECARGV must be a JSON array of strings: <detail>`; such a failure is not recorded
+as unavailable for the process.
 
 The tool starts each worker from its entry ([package](#package)), which MUST post the message
 `{ "type": "ready" }` once the modules of its work have loaded, before any other message: for
@@ -901,8 +906,9 @@ the result the worker would give. `<reason>` is the message of the error thrown 
 `the worker sent a message before it was ready`.
 
 The tool MUST record the entry as unavailable for the rest of the process, with the reason, when
-the cause cannot change within it: the construction threw, or the error emitted before `ready` is
-a `SyntaxError` or has the `code` `ERR_MODULE_NOT_FOUND`,
+the cause cannot change within it: the construction threw (other than by `PI_DENT_WORKER_EXECARGV`,
+above), or the error emitted before `ready` is a `SyntaxError` or has the `code`
+`ERR_MODULE_NOT_FOUND`,
 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`, `ERR_UNKNOWN_FILE_EXTENSION`, `ERR_WORKER_PATH`,
 `ERR_WORKER_INVALID_EXEC_ARGV` or `ERR_INVALID_ARG_VALUE`. Every later call MUST then run that
 work in the thread of `execute` without starting a worker from the entry. After any other cause
@@ -1824,7 +1830,9 @@ code span holding `<div hidden>`, with its notice; a refetch of an existing entr
 outlasts the bound, served `stale` with the entry's files unchanged; a fallback that outlasts the
 deadline, failing with the timeout error naming `extract`; the same page ended within 1000 ms by
 the abort signal; a timer of the test firing on time while an extraction runs; a Markdown body
-with embedded HTML extracted to the same text as before; and a failing worker's tool error.
+with embedded HTML extracted to the same text as before; and a failing worker's tool error. A
+worker start whose `PI_DENT_WORKER_EXECARGV` is not a JSON array of strings MUST fail with the error
+naming it, unrecorded, and with a valid array the worker's `process.execArgv` MUST equal it.
 Through `workers` of [test seam](#test-seam), for the extraction worker and the PDF worker, an
 entry whose module is not found before `ready` and one whose construction throws MUST each give a
 call served in the thread of `execute`, with the extraction or the PDF text the worker gives and

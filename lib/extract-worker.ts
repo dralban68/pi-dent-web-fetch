@@ -121,6 +121,8 @@ export interface WorkerData {
 export interface WorkerStartOptions {
   /** The worker's `workerData`. */
   readonly workerData?: unknown;
+  /** The environment `PI_DENT_WORKER_EXECARGV` is read from: a test seam, `process.env` by default. */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
 }
 
 /** A started worker and the stop that terminates it without counting as a failure; or why none started. */
@@ -130,6 +132,44 @@ export type WorkerStart =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The variable that gives the workers' `execArgv` (specs/web-fetch.md#extraction-worker). */
+const EXEC_ARGV_VARIABLE = "PI_DENT_WORKER_EXECARGV";
+
+/** A value of `PI_DENT_WORKER_EXECARGV` that is not a JSON array of strings. */
+class WorkerExecArgvError extends Error {}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function describe(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "an array with a non-string element";
+  if (typeof value === "object") return "an object";
+  return `a ${typeof value}`;
+}
+
+/**
+ * The `execArgv` of a worker, read from `PI_DENT_WORKER_EXECARGV` of `env`
+ * (specs/web-fetch.md#extraction-worker): none when it is unset or blank, else the JSON array of
+ * strings it holds. Any other value throws an error naming the variable.
+ */
+export function workerExecArgv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string[] {
+  const raw = env[EXEC_ARGV_VARIABLE];
+  if (raw === undefined || raw.trim() === "") return [];
+  const prefix = `${EXEC_ARGV_VARIABLE} must be a JSON array of strings: `;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new WorkerExecArgvError(`${prefix}${errorMessage(error)}`);
+  }
+  if (!isStringArray(parsed)) throw new WorkerExecArgvError(`${prefix}got ${describe(parsed)}`);
+  return parsed;
 }
 
 /**
@@ -151,10 +191,14 @@ export function startWorker(
   if (known !== undefined) return { unavailable: known };
   let worker: Worker;
   try {
-    worker = new Worker(entry, { execArgv: [], workerData: options.workerData });
+    worker = new Worker(entry, {
+      execArgv: workerExecArgv(options.env),
+      workerData: options.workerData,
+    });
   } catch (error) {
     const reason = errorMessage(error);
-    unavailableEntries.set(key, reason);
+    // Why: the environment may change, so an error of PI_DENT_WORKER_EXECARGV is not recorded.
+    if (!(error instanceof WorkerExecArgvError)) unavailableEntries.set(key, reason);
     return { unavailable: reason };
   }
   let ready = false;
