@@ -7,7 +7,7 @@
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { parseTree, type Node, type ParseError } from "jsonc-parser";
 
 const ROOT_KEY = "web";
@@ -40,10 +40,12 @@ export interface ConfigDependencies {
 
 export const ENV_GLOBAL_DIR = "PI_DENT_DIR";
 
-/** specs/web-fetch.md#configuration: `PI_DENT_DIR` verbatim unless unset or blank, else `<homeDir>/.pi/pi-dent`. */
+/** specs/web-fetch.md#configuration: `PI_DENT_DIR` untrimmed, resolved against the process cwd, unless unset or blank; else `<homeDir>/.pi/pi-dent`. */
 export function globalDir(homeDir: string, env: Environment = {}): string {
   const value = env[ENV_GLOBAL_DIR];
-  return value !== undefined && value.trim() !== "" ? value : join(homeDir, ".pi", "pi-dent");
+  return value !== undefined && value.trim() !== ""
+    ? resolve(value)
+    : join(homeDir, ".pi", "pi-dent");
 }
 
 export function layerPaths(

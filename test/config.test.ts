@@ -92,6 +92,10 @@ test("8 the global layer is in PI_DENT_DIR when set, else (unset, empty or blank
   assert.equal(read({ PI_DENT_DIR: "/elsewhere" }), undefined);
   assert.equal(read({ PI_DENT_DIR: "" }), "a/b");
   assert.equal(read({ PI_DENT_DIR: " \t\n" }), "a/b");
+  assert.equal(
+    layerPaths("/work", "/home/u", { PI_DENT_DIR: "rel dir " }).global,
+    join(process.cwd(), "rel dir ", "pi-dent.conf"),
+  );
   assert.equal(read({}), "a/b");
 });
 
