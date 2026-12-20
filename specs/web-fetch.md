@@ -1581,8 +1581,9 @@ The extension MUST read the configuration as pi-dent-agent `specs/config-file.md
 3 and 7, specify it, once per extension instance, at its first `session_start`, or at its first
 call when no `session_start` came before; a layer those sections drop is dropped without a
 diagnostic from this extension. The global layer is `pi-dent.conf` in the pi-dent global folder:
-the value of `PI_DENT_DIR` of `env` ([test seam](#test-seam)), used verbatim, when it is set and
-not empty, otherwise `<homeDir>/.pi/pi-dent`; the project layer stays `<cwd>/.pi/pi-dent/pi-dent.conf`. A `web` value that is not an object, and a `web.reformatModel` or
+the value of `PI_DENT_DIR` of `env` ([test seam](#test-seam)), used verbatim, when it holds a
+character other than whitespace, otherwise `<homeDir>/.pi/pi-dent` (pi-dent-agent
+`specs/config-file.md#pi-dent-dir`); the project layer stays `<cwd>/.pi/pi-dent/pi-dent.conf`. A `web` value that is not an object, and a `web.reformatModel` or
 `web.cache` that is not a non-empty string after trimming, MUST each produce one diagnostic and be
 ignored. `web.reformat`, a key of earlier versions that turned the reformat on or off for every
 call, is no longer read: with any value it MUST produce its own diagnostic and be ignored, and it
@@ -1768,7 +1769,7 @@ and setting, the tool error for a refused parameter, `.gitignore` in each new lo
 result's path lines for a cache under cwd and outside it.
 
 Configuration tests MUST cover the global layer read from `PI_DENT_DIR` when it is set, and from
-`<homeDir>/.pi/pi-dent` when it is unset or empty.
+`<homeDir>/.pi/pi-dent` when it is unset, empty or whitespace only.
 
 Tests MUST cover an empty section removed (a heading followed only by the next heading), a
 heading kept because its subsection holds content, and a table cell holding a list and one holding

@@ -74,7 +74,7 @@ const INVENTORY = [
   { provider: "gw", id: "org/model:free", reasoning: false },
 ];
 
-test("8 the global layer is in PI_DENT_DIR when set, else in <homeDir>/.pi/pi-dent", () => {
+test("8 the global layer is in PI_DENT_DIR when set, else (unset, empty or blank) in <homeDir>/.pi/pi-dent", () => {
   const text = '{ "web": { "reformatModel": "a/b" } }';
   const read = (env: Record<string, string>) =>
     loadWebConfig({
@@ -91,6 +91,7 @@ test("8 the global layer is in PI_DENT_DIR when set, else in <homeDir>/.pi/pi-de
   assert.equal(read({ PI_DENT_DIR: "/alpha/pi-dent" }), "a/b");
   assert.equal(read({ PI_DENT_DIR: "/elsewhere" }), undefined);
   assert.equal(read({ PI_DENT_DIR: "" }), "a/b");
+  assert.equal(read({ PI_DENT_DIR: " \t\n" }), "a/b");
   assert.equal(read({}), "a/b");
 });
 
